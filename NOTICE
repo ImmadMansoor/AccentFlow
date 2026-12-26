@@ -1,0 +1,23 @@
+AccentFlow — Third-Party Notices & License Attributions
+=======================================================
+
+Core AccentFlow source code is dual-licensed under MIT OR Apache-2.0.
+
+Third-Party Rust Crates & Audio Components:
+- nnnoiseless (BSD-3-Clause): Pure-Rust port of Xiph's RNNoise neural denoiser.
+- wasapi (MIT): Windows Core Audio / WASAPI COM bindings.
+- rubato (MIT OR Apache-2.0): Pure-Rust synchronous & asynchronous audio resampling.
+- ringbuf (MIT OR Apache-2.0): Lock-free SPSC ring buffer.
+- hound (Apache-2.0): Pure-Rust WAV encoder/decoder.
+- tray-icon (MIT OR Apache-2.0): Native OS system tray integration.
+- Tauri v2 (MIT OR Apache-2.0): Desktop shell framework.
+
+External Optional User-Installed Tools (NOT bundled):
+- VB-Cable (VB-Audio, proprietary donationware): Discovered solely via standard Windows audio device enumeration if installed by the user.
+- FFmpeg (LGPL): Invoked out-of-process only for MP4/MKV/MP3 remuxing in Studio Mode.
+
+Planned Phase 2/3 AI Models (On-demand user download, NOT compiled into binary):
+- Silero VAD (MIT)
+- NVIDIA Parakeet-TDT 0.6B v2 (CC-BY-4.0)
+- Kyutai Pocket TTS without-voice-cloning (MIT code / CC-BY-4.0 weights) + audited CC0 / CC-BY-4.0 voices only (all CC-BY-NC voices explicitly excluded)
+- Meta AudioSeal (MIT) & Meta HTDemucs v4 (MIT, opt-in)

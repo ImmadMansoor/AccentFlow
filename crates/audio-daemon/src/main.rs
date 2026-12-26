@@ -1,0 +1,303 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use accentflow_audio::{build_diagnostics, list_audio_devices, AudioEngine};
+use accentflow_protocol::{DaemonCommand, DaemonResponse, DAEMON_PIPE_NAME};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::windows::named_pipe::ServerOptions;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon, TrayIconBuilder};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_QUIT,
+};
+
+fn build_tray_rgba_icon() -> Icon {
+    // 32x32 crisp cyan-on-navy waveform badge (zero external asset needed)
+    let w = 32usize;
+    let h = 32usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= 14.5 {
+                // Dark studio navy background
+                rgba[idx] = 15;
+                rgba[idx + 1] = 23;
+                rgba[idx + 2] = 42;
+                rgba[idx + 3] = 255;
+
+                // Cyan ring border
+                if dist >= 12.2 {
+                    rgba[idx] = 34;
+                    rgba[idx + 1] = 211;
+                    rgba[idx + 2] = 238;
+                    rgba[idx + 3] = 255;
+                }
+
+                // Three vertical audio bars inside the badge
+                let in_bar = (x >= 9 && x <= 11 && y >= 12 && y <= 20)
+                    || (x >= 15 && x <= 17 && y >= 7 && y <= 25)
+                    || (x >= 21 && x <= 23 && y >= 11 && y <= 21);
+                if in_bar {
+                    rgba[idx] = 56;
+                    rgba[idx + 1] = 189;
+                    rgba[idx + 2] = 248;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    Icon::from_rgba(rgba, w as u32, h as u32).expect("valid 32x32 RGBA tray icon")
+}
+
+fn spawn_studio_ui() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let ui_exe = dir.join("accentflow.exe");
+            if ui_exe.exists() {
+                let _ = Command::new(ui_exe).spawn();
+                return;
+            }
+        }
+    }
+    tracing::info!("Open Studio UI requested from tray");
+}
+
+fn handle_command(
+    engine: &Arc<Mutex<AudioEngine>>,
+    shutdown: &Arc<AtomicBool>,
+    main_tid: u32,
+    cmd: DaemonCommand,
+) -> DaemonResponse {
+    match cmd {
+        DaemonCommand::Ping => DaemonResponse::Pong {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        DaemonCommand::ListDevices => DaemonResponse::Devices(list_audio_devices()),
+        DaemonCommand::GetDiagnostics => {
+            let t = engine.lock().unwrap().get_telemetry();
+            DaemonResponse::Diagnostics(build_diagnostics(
+                t.active_input_id.as_deref(),
+                t.active_output_id.as_deref(),
+            ))
+        }
+        DaemonCommand::GetTelemetry => {
+            let t = engine.lock().unwrap().get_telemetry();
+            DaemonResponse::Telemetry(t)
+        }
+        DaemonCommand::GetDspConfig => {
+            let cfg = engine.lock().unwrap().get_dsp_config();
+            DaemonResponse::DspConfig(cfg)
+        }
+        DaemonCommand::SetDspConfig { config } => {
+            engine.lock().unwrap().set_dsp_config(config.clone());
+            DaemonResponse::DspConfig(config)
+        }
+        DaemonCommand::StartEngine {
+            input_id,
+            output_id,
+            virtual_routing,
+        } => {
+            let mut guard = engine.lock().unwrap();
+            match guard.start(input_id, output_id, virtual_routing) {
+                Ok(()) => DaemonResponse::Telemetry(guard.get_telemetry()),
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::StopEngine => {
+            let mut guard = engine.lock().unwrap();
+            guard.stop();
+            DaemonResponse::Telemetry(guard.get_telemetry())
+        }
+        DaemonCommand::StartRecording { output_path } => {
+            let guard = engine.lock().unwrap();
+            match guard.start_recording(output_path) {
+                Ok(()) => DaemonResponse::Telemetry(guard.get_telemetry()),
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::StopRecording => {
+            let guard = engine.lock().unwrap();
+            match guard.stop_recording() {
+                Ok(_) => DaemonResponse::Telemetry(guard.get_telemetry()),
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::RunMicTest {
+            duration_secs,
+            playback_device_id,
+        } => {
+            let guard = engine.lock().unwrap();
+            match guard.run_mic_test(duration_secs, playback_device_id) {
+                Ok(()) => DaemonResponse::Telemetry(guard.get_telemetry()),
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::ReplayMicTest { playback_device_id } => {
+            let guard = engine.lock().unwrap();
+            match guard.replay_mic_test(playback_device_id) {
+                Ok(()) => DaemonResponse::Telemetry(guard.get_telemetry()),
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::Shutdown => {
+            engine.lock().unwrap().stop();
+            shutdown.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = PostThreadMessageW(main_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            DaemonResponse::Ok {
+                message: "Shutting down audio-daemon".into(),
+            }
+        }
+    }
+}
+
+async fn run_named_pipe_server(
+    engine: Arc<Mutex<AudioEngine>>,
+    shutdown: Arc<AtomicBool>,
+    main_tid: u32,
+) {
+    let mut is_first = true;
+    while !shutdown.load(Ordering::Relaxed) {
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(is_first);
+        is_first = false;
+
+        let server = match opts.create(DAEMON_PIPE_NAME) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("Failed to create named pipe {DAEMON_PIPE_NAME}: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+
+        if server.connect().await.is_err() {
+            continue;
+        }
+
+        let eng = Arc::clone(&engine);
+        let sd = Arc::clone(&shutdown);
+        tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let resp = match serde_json::from_str::<DaemonCommand>(&line) {
+                    Ok(cmd) => handle_command(&eng, &sd, main_tid, cmd),
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("Invalid IPC command: {e}"),
+                    },
+                };
+                if let Ok(mut json) = serde_json::to_string(&resp) {
+                    json.push('\n');
+                    if writer.write_all(json.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+                if sd.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "audio_daemon=info,accentflow_audio=info".into()),
+        )
+        .init();
+
+    let main_tid = unsafe { GetCurrentThreadId() };
+    let engine = Arc::new(Mutex::new(AudioEngine::new()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    // Spawn Tokio Named Pipe IPC server on a background thread
+    let ipc_engine = Arc::clone(&engine);
+    let ipc_shutdown = Arc::clone(&shutdown);
+    std::thread::Builder::new()
+        .name("accentflow-ipc".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(run_named_pipe_server(ipc_engine, ipc_shutdown, main_tid));
+        })
+        .expect("spawn ipc thread");
+
+    // Native Win32 system tray (ZERO WebView2, ZERO GPU VRAM)
+    let tray_menu = Menu::new();
+    let item_open = MenuItem::new("Open AccentFlow Studio", true, None);
+    let item_stop = MenuItem::new("Stop Live Mic", true, None);
+    let item_quit = MenuItem::new("Quit AccentFlow Daemon", true, None);
+    let open_id = item_open.id().clone();
+    let stop_id = item_stop.id().clone();
+    let quit_id = item_quit.id().clone();
+    let _ = tray_menu.append_items(&[&item_open, &item_stop, &item_quit]);
+
+    let _tray = TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu))
+        .with_tooltip("AccentFlow — Zero-VRAM Audio Daemon")
+        .with_icon(build_tray_rgba_icon())
+        .build()
+        .ok();
+
+    let menu_engine = Arc::clone(&engine);
+    let menu_shutdown = Arc::clone(&shutdown);
+    std::thread::spawn(move || {
+        let rx = MenuEvent::receiver();
+        while let Ok(ev) = rx.recv() {
+            if ev.id == open_id {
+                spawn_studio_ui();
+            } else if ev.id == stop_id {
+                menu_engine.lock().unwrap().stop();
+            } else if ev.id == quit_id {
+                menu_engine.lock().unwrap().stop();
+                menu_shutdown.store(true, Ordering::SeqCst);
+                unsafe {
+                    let _ = PostThreadMessageW(main_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                break;
+            }
+        }
+    });
+
+    // Lightweight Win32 message loop for the tray icon
+    unsafe {
+        let mut msg = MSG::default();
+        while !shutdown.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    engine.lock().unwrap().stop();
+}

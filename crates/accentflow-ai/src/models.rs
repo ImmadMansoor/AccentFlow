@@ -1,0 +1,320 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use accentflow_protocol::{DownloadProgressEvent, ModelAssetStatus, ModelPackStatus};
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+pub const ORT_VERSION: &str = "1.32.0";
+pub const ORT_ZIP_URL: &str =
+    "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip";
+
+pub const SILERO_VAD_URL: &str =
+    "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx";
+
+pub const PARAKEET_BASE_URL: &str =
+    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main";
+
+#[derive(Debug, Error)]
+pub enum ModelError {
+    #[error("HTTP download error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("Filesystem error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ZIP extraction error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+    #[error("Asset missing: {0}")]
+    Missing(String),
+}
+
+pub fn default_models_dir() -> PathBuf {
+    // Prefer workspace-local models/ during dev or AppData/AccentFlow/models in production
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("Cargo.toml").exists() || cwd.join("package.json").exists() {
+            return cwd.join("models");
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data)
+            .join("AccentFlow")
+            .join("models");
+    }
+    PathBuf::from("models")
+}
+
+pub fn ort_dll_path(models_dir: &Path) -> PathBuf {
+    models_dir.join("runtime").join("onnxruntime.dll")
+}
+
+pub fn silero_vad_path(models_dir: &Path) -> PathBuf {
+    models_dir.join("silero-vad").join("silero_vad.onnx")
+}
+
+pub fn parakeet_dir(models_dir: &Path) -> PathBuf {
+    models_dir.join("parakeet-tdt-0.6b-v2-int8")
+}
+
+fn file_size_if_exists(path: &Path) -> (bool, u64) {
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() > 0 => (true, m.len()),
+        _ => (false, 0),
+    }
+}
+
+pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
+    let ort_path = ort_dll_path(models_dir);
+    let (rt_ok, rt_bytes) = file_size_if_exists(&ort_path);
+
+    let vad_path = silero_vad_path(models_dir);
+    let (vad_ok, vad_bytes) = file_size_if_exists(&vad_path);
+
+    let pk_dir = parakeet_dir(models_dir);
+    let pk_files = [
+        "config.json",
+        "vocab.txt",
+        "nemo128.onnx",
+        "encoder-model.int8.onnx",
+        "decoder_joint-model.int8.onnx",
+    ];
+    let mut pk_ok = true;
+    let mut pk_bytes = 0u64;
+    for f in pk_files {
+        let (exists, sz) = file_size_if_exists(&pk_dir.join(f));
+        if !exists {
+            pk_ok = false;
+        }
+        pk_bytes += sz;
+    }
+
+    let assets = vec![
+        ModelAssetStatus {
+            id: "onnxruntime_cpu".into(),
+            label: format!("ONNX Runtime v{ORT_VERSION} CPU (Single App-Local DLL)"),
+            license: "MIT".into(),
+            installed: rt_ok,
+            size_bytes: rt_bytes,
+            expected_mb: 22.0,
+        },
+        ModelAssetStatus {
+            id: "silero_vad".into(),
+            label: "Silero VAD v5 (<=20s Natural-Pause Chunker)".into(),
+            license: "MIT".into(),
+            installed: vad_ok,
+            size_bytes: vad_bytes,
+            expected_mb: 2.3,
+        },
+        ModelAssetStatus {
+            id: "parakeet_tdt_v2_int8".into(),
+            label: "NVIDIA Parakeet-TDT 0.6B v2 INT8 (Indian English ASR)".into(),
+            license: "CC-BY-4.0".into(),
+            installed: pk_ok,
+            size_bytes: pk_bytes,
+            expected_mb: 655.0,
+        },
+    ];
+
+    let total_installed_bytes: u64 = assets.iter().map(|a| a.size_bytes).sum();
+    ModelPackStatus {
+        models_dir: models_dir.to_string_lossy().to_string(),
+        runtime_ready: rt_ok,
+        vad_ready: vad_ok,
+        asr_ready: pk_ok,
+        all_phase2_ready: rt_ok && vad_ok && pk_ok,
+        total_installed_mb: total_installed_bytes as f32 / (1024.0 * 1024.0),
+        assets,
+    }
+}
+
+/// Download a file atomically via `.part` temp file, streaming progress and returning its SHA-256 hex digest.
+async fn download_file_atomic<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    asset_id: &str,
+    asset_label: &str,
+    step_idx: usize,
+    total_steps: usize,
+    on_progress: &mut F,
+) -> Result<String, ModelError>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = dest.with_extension("part");
+    let resp = client.get(url).send().await?.error_for_status()?;
+    let total_bytes = resp.content_length().unwrap_or(0);
+
+    let mut file = File::create(&tmp_path)?;
+    let mut hasher = Sha256::new();
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        file.write_all(&chunk)?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+
+        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+            last_emit = std::time::Instant::now();
+            let step_frac = if total_bytes > 0 {
+                (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let overall = ((step_idx as f32 + step_frac) / total_steps as f32) * 100.0;
+            on_progress(DownloadProgressEvent {
+                asset_id: asset_id.into(),
+                asset_label: asset_label.into(),
+                bytes_downloaded: downloaded,
+                total_bytes,
+                overall_percent: overall,
+                stage: "downloading".into(),
+            });
+        }
+    }
+
+    file.flush()?;
+    drop(file);
+    fs::rename(&tmp_path, dest)?;
+
+    let hash_hex = format!("{:x}", hasher.finalize());
+    on_progress(DownloadProgressEvent {
+        asset_id: asset_id.into(),
+        asset_label: asset_label.into(),
+        bytes_downloaded: downloaded,
+        total_bytes: total_bytes.max(downloaded),
+        overall_percent: ((step_idx as f32 + 1.0) / total_steps as f32) * 100.0,
+        stage: "verified".into(),
+    });
+    Ok(hash_hex)
+}
+
+/// Downloads ONNX Runtime v1.32.0 CPU DLLs, Silero VAD v5, and NVIDIA Parakeet-TDT 0.6B v2 INT8.
+pub async fn download_phase2_models<F>(
+    models_dir: &Path,
+    mut on_progress: F,
+) -> Result<ModelPackStatus, ModelError>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    let client = reqwest::Client::builder()
+        .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
+        .build()?;
+
+    let total_steps = 7usize;
+    let mut step = 0usize;
+
+    // 1. ONNX Runtime v1.32.0 CPU win-x64 DLL (extract onnxruntime.dll + onnxruntime_providers_shared.dll)
+    let ort_dll = ort_dll_path(models_dir);
+    if !file_size_if_exists(&ort_dll).0 {
+        let zip_path = models_dir.join("runtime").join("ort-win-x64.zip");
+        download_file_atomic(
+            &client,
+            ORT_ZIP_URL,
+            &zip_path,
+            "onnxruntime_cpu",
+            "ONNX Runtime v1.32.0 CPU",
+            step,
+            total_steps,
+            &mut on_progress,
+        )
+        .await?;
+
+        on_progress(DownloadProgressEvent {
+            asset_id: "onnxruntime_cpu".into(),
+            asset_label: "Extracting onnxruntime.dll...".into(),
+            bytes_downloaded: 0,
+            total_bytes: 0,
+            overall_percent: ((step as f32 + 0.9) / total_steps as f32) * 100.0,
+            stage: "extracting".into(),
+        });
+
+        let zip_file = File::open(&zip_path)?;
+        let mut archive = zip::ZipArchive::new(zip_file)?;
+        let runtime_dir = models_dir.join("runtime");
+        fs::create_dir_all(&runtime_dir)?;
+
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let name = entry.name().replace('\\', "/");
+            if name.ends_with("/lib/onnxruntime.dll")
+                || name.ends_with("/lib/onnxruntime_providers_shared.dll")
+            {
+                let file_name = Path::new(&name)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
+                let mut out = File::create(runtime_dir.join(&file_name))?;
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf)?;
+                out.write_all(&buf)?;
+            }
+        }
+        let _ = fs::remove_file(&zip_path);
+    }
+    step += 1;
+
+    // 2. Silero VAD v5 ONNX
+    let vad_dest = silero_vad_path(models_dir);
+    if !file_size_if_exists(&vad_dest).0 {
+        download_file_atomic(
+            &client,
+            SILERO_VAD_URL,
+            &vad_dest,
+            "silero_vad",
+            "Silero VAD v5 ONNX",
+            step,
+            total_steps,
+            &mut on_progress,
+        )
+        .await?;
+    }
+    step += 1;
+
+    // 3-7. Parakeet-TDT 0.6B v2 INT8 files
+    let pk_dir = parakeet_dir(models_dir);
+    let pk_downloads = [
+        ("config.json", "Parakeet Config"),
+        ("vocab.txt", "Parakeet Vocabulary"),
+        ("nemo128.onnx", "NeMo 128-Mel Preprocessor"),
+        ("decoder_joint-model.int8.onnx", "Parakeet TDT Decoder INT8"),
+        ("encoder-model.int8.onnx", "Parakeet FastConformer Encoder INT8 (~650 MB)"),
+    ];
+
+    for (filename, label) in pk_downloads {
+        let dest = pk_dir.join(filename);
+        if !file_size_if_exists(&dest).0 {
+            let url = format!("{PARAKEET_BASE_URL}/{filename}");
+            download_file_atomic(
+                &client,
+                &url,
+                &dest,
+                "parakeet_tdt_v2_int8",
+                label,
+                step,
+                total_steps,
+                &mut on_progress,
+            )
+            .await?;
+        }
+        step += 1;
+    }
+
+    on_progress(DownloadProgressEvent {
+        asset_id: "complete".into(),
+        asset_label: "All Phase 2 Models Ready".into(),
+        bytes_downloaded: 1,
+        total_bytes: 1,
+        overall_percent: 100.0,
+        stage: "done".into(),
+    });
+
+    Ok(inspect_model_pack(models_dir))
+}

@@ -1,0 +1,349 @@
+use serde::{Deserialize, Serialize};
+
+/// Canonical Windows Named Pipe for UI <-> Zero-VRAM audio-daemon IPC.
+pub const DAEMON_PIPE_NAME: &str = r"\\.\pipe\accentflow-daemon-v1";
+
+/// Canonical internal DSP sample rate (matches Windows default, RNNoise, and Discord Opus).
+pub const CANONICAL_SAMPLE_RATE: u32 = 48_000;
+
+/// Exact RNNoise frame hop size at 48 kHz (10.0 ms).
+pub const RNNOISE_FRAME_SIZE: usize = 480;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DspPreset {
+    StudioBroadcast,
+    CleanCall,
+    PodcastWarm,
+    RawBypass,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DspConfig {
+    pub preset: DspPreset,
+    pub rnnoise_enabled: bool,
+    pub highpass_enabled: bool,
+    pub highpass_hz: f32,
+    pub gate_enabled: bool,
+    pub gate_threshold_db: f32,
+    pub eq_enabled: bool,
+    pub eq_low_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_high_db: f32,
+    pub compressor_enabled: bool,
+    pub compressor_threshold_db: f32,
+    pub compressor_ratio: f32,
+    pub makeup_gain_db: f32,
+    pub input_gain_db: f32,
+}
+
+impl DspConfig {
+    pub fn from_preset(preset: DspPreset) -> Self {
+        match preset {
+            DspPreset::StudioBroadcast => Self {
+                preset,
+                rnnoise_enabled: true,
+                highpass_enabled: true,
+                highpass_hz: 80.0,
+                gate_enabled: true,
+                gate_threshold_db: -46.0,
+                eq_enabled: true,
+                eq_low_db: 2.5,
+                eq_mid_db: 2.0,
+                eq_high_db: 2.5,
+                compressor_enabled: true,
+                compressor_threshold_db: -20.0,
+                compressor_ratio: 3.2,
+                makeup_gain_db: 3.0,
+                input_gain_db: 0.0,
+            },
+            DspPreset::CleanCall => Self {
+                preset,
+                rnnoise_enabled: true,
+                highpass_enabled: true,
+                highpass_hz: 90.0,
+                gate_enabled: true,
+                gate_threshold_db: -44.0,
+                eq_enabled: true,
+                eq_low_db: 0.5,
+                eq_mid_db: 2.5,
+                eq_high_db: 1.5,
+                compressor_enabled: true,
+                compressor_threshold_db: -18.0,
+                compressor_ratio: 2.8,
+                makeup_gain_db: 2.0,
+                input_gain_db: 0.0,
+            },
+            DspPreset::PodcastWarm => Self {
+                preset,
+                rnnoise_enabled: true,
+                highpass_enabled: true,
+                highpass_hz: 70.0,
+                gate_enabled: true,
+                gate_threshold_db: -50.0,
+                eq_enabled: true,
+                eq_low_db: 4.0,
+                eq_mid_db: 1.0,
+                eq_high_db: 2.0,
+                compressor_enabled: true,
+                compressor_threshold_db: -22.0,
+                compressor_ratio: 3.5,
+                makeup_gain_db: 3.5,
+                input_gain_db: 0.0,
+            },
+            DspPreset::RawBypass => Self {
+                preset,
+                rnnoise_enabled: false,
+                highpass_enabled: false,
+                highpass_hz: 80.0,
+                gate_enabled: false,
+                gate_threshold_db: -50.0,
+                eq_enabled: false,
+                eq_low_db: 0.0,
+                eq_mid_db: 0.0,
+                eq_high_db: 0.0,
+                compressor_enabled: false,
+                compressor_threshold_db: -18.0,
+                compressor_ratio: 2.0,
+                makeup_gain_db: 0.0,
+                input_gain_db: 0.0,
+            },
+        }
+    }
+}
+
+impl Default for DspConfig {
+    fn default() -> Self {
+        Self::from_preset(DspPreset::StudioBroadcast)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub is_virtual_cable: bool,
+    pub is_bluetooth_hfp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceList {
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub outputs: Vec<AudioDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineStatus {
+    Stopped,
+    Running,
+    RecoveringHotPlug,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicTestPhase {
+    Idle,
+    Recording,
+    PlayingBack,
+    Ready,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTelemetry {
+    pub status: EngineStatus,
+    pub last_error: Option<String>,
+    pub active_input_id: Option<String>,
+    pub active_output_id: Option<String>,
+    pub capture_sample_rate: u32,
+    pub render_sample_rate: u32,
+    pub input_resampler_active: bool,
+    pub virtual_routing_enabled: bool,
+    pub input_rms_db: f32,
+    pub output_rms_db: f32,
+    pub output_peak_db: f32,
+    pub vad_probability: f32,
+    pub gate_open: bool,
+    pub gain_reduction_db: f32,
+    pub asrc_ppm_offset: f32,
+    pub ringbuf_fill_ms: f32,
+    pub xrun_count: u64,
+    pub estimated_local_latency_ms: f32,
+    pub wasapi_capture_latency_ms: f32,
+    pub wasapi_render_latency_ms: f32,
+    pub is_recording: bool,
+    pub recording_seconds: f32,
+    pub last_recording_path: Option<String>,
+    pub mic_test_phase: MicTestPhase,
+    pub mic_test_progress: f32,
+    pub waveform: Vec<f32>,
+    pub daemon_pid: u32,
+}
+
+impl Default for LiveTelemetry {
+    fn default() -> Self {
+        Self {
+            status: EngineStatus::Stopped,
+            last_error: None,
+            active_input_id: None,
+            active_output_id: None,
+            capture_sample_rate: CANONICAL_SAMPLE_RATE,
+            render_sample_rate: CANONICAL_SAMPLE_RATE,
+            input_resampler_active: false,
+            virtual_routing_enabled: false,
+            input_rms_db: -96.0,
+            output_rms_db: -96.0,
+            output_peak_db: -96.0,
+            vad_probability: 0.0,
+            gate_open: false,
+            gain_reduction_db: 0.0,
+            asrc_ppm_offset: 0.0,
+            ringbuf_fill_ms: 0.0,
+            xrun_count: 0,
+            estimated_local_latency_ms: 0.0,
+            wasapi_capture_latency_ms: 0.0,
+            wasapi_render_latency_ms: 0.0,
+            is_recording: false,
+            recording_seconds: 0.0,
+            last_recording_path: None,
+            mic_test_phase: MicTestPhase::Idle,
+            mic_test_progress: 0.0,
+            waveform: vec![0.0; 64],
+            daemon_pid: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticItem {
+    pub severity: String, // "ok" | "warn" | "error"
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub vb_cable_detected: bool,
+    pub vb_cable_device_name: Option<String>,
+    pub bluetooth_hfp_warning: bool,
+    pub sample_rate_mismatch: bool,
+    pub items: Vec<DiagnosticItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum DaemonCommand {
+    Ping,
+    ListDevices,
+    GetDiagnostics,
+    GetTelemetry,
+    GetDspConfig,
+    SetDspConfig { config: DspConfig },
+    StartEngine {
+        input_id: Option<String>,
+        output_id: Option<String>,
+        virtual_routing: bool,
+    },
+    StopEngine,
+    StartRecording { output_path: String },
+    StopRecording,
+    RunMicTest {
+        duration_secs: f32,
+        playback_device_id: Option<String>,
+    },
+    ReplayMicTest {
+        playback_device_id: Option<String>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Pong { pid: u32, version: String },
+    Devices(DeviceList),
+    Diagnostics(DiagnosticsReport),
+    Telemetry(LiveTelemetry),
+    DspConfig(DspConfig),
+    Ok { message: String },
+    Error { message: String },
+}
+
+// ============================================================================
+// Phase 2: Studio Model Pack, VAD Chunking & Parakeet-TDT Transcript Types
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelAssetStatus {
+    pub id: String,
+    pub label: String,
+    pub license: String,
+    pub installed: bool,
+    pub size_bytes: u64,
+    pub expected_mb: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelPackStatus {
+    pub models_dir: String,
+    pub runtime_ready: bool,
+    pub vad_ready: bool,
+    pub asr_ready: bool,
+    pub all_phase2_ready: bool,
+    pub total_installed_mb: f32,
+    pub assets: Vec<ModelAssetStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadProgressEvent {
+    pub asset_id: String,
+    pub asset_label: String,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub overall_percent: f32,
+    pub stage: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptionProgressEvent {
+    pub stage: String, // "decoding" | "vad" | "transcribing" | "done"
+    pub detail: String,
+    pub percent: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptWord {
+    pub text: String,
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub confidence: f32,
+    pub flagged: bool,
+    pub flag_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptSegment {
+    pub id: usize,
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub text: String,
+    pub original_text: String,
+    pub avg_confidence: f32,
+    pub flagged_count: usize,
+    pub words: Vec<TranscriptWord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioTranscript {
+    pub source_path: String,
+    pub duration_sec: f32,
+    pub sample_rate_original: u32,
+    pub vad_chunk_count: usize,
+    pub processing_time_sec: f32,
+    pub rtf: f32,
+    pub segments: Vec<TranscriptSegment>,
+}

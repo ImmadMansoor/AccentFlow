@@ -1,0 +1,21 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+target/
+src-tauri/target/
+
+# Local recordings & downloaded models
+models/
+recordings/
+*.wav
+*.flac
+*.mp3
+*.mp4
+*.onnx
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
