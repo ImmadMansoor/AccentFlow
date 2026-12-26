@@ -5,8 +5,12 @@ import type {
   DiagnosticsReport,
   DownloadProgressEvent,
   DspConfig,
+  DubExportFormat,
+  DubProgressEvent,
+  LivePhraseResult,
   LiveTelemetry,
   ModelPackStatus,
+  StudioDubResult,
   StudioTranscript,
   TranscriptSegment,
   TranscriptionProgressEvent,
@@ -58,4 +62,49 @@ export const daemonApi = {
     cb: (ev: TranscriptionProgressEvent) => void
   ): Promise<UnlistenFn> =>
     listen<TranscriptionProgressEvent>("transcription-progress", (e) => cb(e.payload)),
+  // Phase 3 Studio Dubbing & Live Phrase 1-2s commands
+  dubAndExportStudio: (
+    segments: TranscriptSegment[],
+    voiceId: string,
+    glossary: [string, string][],
+    format: DubExportFormat,
+    originalMediaPath: string | null,
+    minDurationSec: number
+  ) =>
+    invoke<StudioDubResult | null>("dub_and_export_studio", {
+      segments,
+      voiceId,
+      glossary,
+      format,
+      originalMediaPath,
+      minDurationSec,
+    }),
+  onDubProgress: (cb: (ev: DubProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<DubProgressEvent>("dub-progress", (e) => cb(e.payload)),
+  playWavPreview: (
+    wavPath: string,
+    routeToVirtual: boolean,
+    previewOnSpeakers: boolean
+  ) =>
+    invoke<void>("play_wav_preview", {
+      wavPath,
+      routeToVirtual,
+      previewOnSpeakers,
+    }),
+  warmupLivePhrase: () => invoke<boolean>("warmup_live_phrase"),
+  unloadLivePhrase: () => invoke<boolean>("unload_live_phrase"),
+  isLivePhraseWarm: () => invoke<boolean>("is_live_phrase_warm"),
+  livePhrasePttStart: () => invoke<void>("live_phrase_ptt_start"),
+  livePhrasePttStop: (
+    voiceId: string,
+    glossary: [string, string][],
+    routeToVirtual: boolean,
+    previewOnSpeakers: boolean
+  ) =>
+    invoke<LivePhraseResult>("live_phrase_ptt_stop", {
+      voiceId,
+      glossary,
+      routeToVirtual,
+      previewOnSpeakers,
+    }),
 };

@@ -9,20 +9,27 @@ import {
   FileAudio,
   FileText,
   FolderOpen,
+  Globe,
   Loader2,
   Music2,
+  Play,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
   Wand2,
   Zap,
 } from "lucide-react";
 import { daemonApi, isTauriRuntime } from "../api";
-import type {
-  DownloadProgressEvent,
-  ModelPackStatus,
-  StudioTranscript,
-  TranscriptSegment,
-  TranscriptionProgressEvent,
+import {
+  AUDITED_VOICES,
+  type DownloadProgressEvent,
+  type DubExportFormat,
+  type DubProgressEvent,
+  type ModelPackStatus,
+  type StudioDubResult,
+  type StudioTranscript,
+  type TranscriptSegment,
+  type TranscriptionProgressEvent,
 } from "../types";
 
 interface Props {
@@ -61,6 +68,14 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [onlyFlagged, setOnlyFlagged] = useState(false);
 
+  // Phase 3 Dubbing & Synthesis state
+  const [accentFilter, setAccentFilter] = useState<"en-GB" | "en-US">("en-GB");
+  const [selectedVoice, setSelectedVoice] = useState<string>("stuart_bell");
+  const [exportFormat, setExportFormat] = useState<DubExportFormat>("wav");
+  const [dubbing, setDubbing] = useState(false);
+  const [dubProgress, setDubProgress] = useState<DubProgressEvent | null>(null);
+  const [dubResult, setDubResult] = useState<StudioDubResult | null>(null);
+
   const refreshModelStatus = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
@@ -79,6 +94,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
     if (!isTauriRuntime()) return;
     let unlistenDl: (() => void) | undefined;
     let unlistenTx: (() => void) | undefined;
+    let unlistenDub: (() => void) | undefined;
 
     daemonApi.onDownloadProgress((ev) => setDlProgress(ev)).then((fn) => {
       unlistenDl = fn;
@@ -86,10 +102,14 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
     daemonApi.onTranscriptionProgress((ev) => setTxProgress(ev)).then((fn) => {
       unlistenTx = fn;
     });
+    daemonApi.onDubProgress((ev) => setDubProgress(ev)).then((fn) => {
+      unlistenDub = fn;
+    });
 
     return () => {
       unlistenDl?.();
       unlistenTx?.();
+      unlistenDub?.();
     };
   }, []);
 
@@ -183,6 +203,39 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
       setErrorMsg(`Export failed: ${e}`);
     }
   };
+
+  const handleDubAndExport = async () => {
+    if (!isTauriRuntime() || segments.length === 0 || dubbing) return;
+    setErrorMsg(null);
+    setExportNotice(null);
+    setDubbing(true);
+    setDubProgress({ stage: "loading_tts", detail: "Starting Kyutai Pocket TTS...", percent: 4 });
+    try {
+      const pairs: [string, string][] = glossaryPairs.map((p) => [p.from, p.to]);
+      const res = await daemonApi.dubAndExportStudio(
+        segments,
+        selectedVoice,
+        pairs,
+        exportFormat,
+        selectedMediaPath || null,
+        transcript?.duration_sec ?? 0
+      );
+      if (res) {
+        setDubResult(res);
+        setExportNotice(
+          `Dubbed ${res.total_duration_sec.toFixed(1)}s in ${res.processing_time_sec.toFixed(
+            1
+          )}s (${res.voice_id}, ${res.voice_license}) → ${res.output_path}`
+        );
+      }
+    } catch (e) {
+      setErrorMsg(`Dubbing failed: ${e}`);
+    } finally {
+      setDubbing(false);
+    }
+  };
+
+  const filteredVoices = AUDITED_VOICES.filter((v) => v.accent === accentFilter);
 
   const visibleSegments = onlyFlagged
     ? segments.filter((s) => s.flagged_count > 0)
@@ -406,17 +459,17 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
             <div className="mb-2.5 flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
                 <Download className="h-4 w-4 text-cyan-400" />
-                Phase 2 Local ONNX Pack
+                Core Studio ONNX Pack
               </div>
               <span
                 className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                  modelStatus?.all_phase2_ready
+                  modelStatus?.all_phase3_ready
                     ? "bg-emerald-500/15 text-emerald-300"
                     : "bg-amber-500/15 text-amber-300"
                 }`}
               >
-                {modelStatus?.all_phase2_ready
-                  ? `Ready (${modelStatus.total_installed_mb.toFixed(0)} MB)`
+                {modelStatus?.all_phase3_ready
+                  ? `All Ready (${modelStatus.total_installed_mb.toFixed(0)} MB)`
                   : "Download Required"}
               </span>
             </div>
@@ -470,7 +523,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
               ))}
             </div>
 
-            {!modelStatus?.all_phase2_ready && (
+            {!modelStatus?.all_phase3_ready && (
               <button
                 onClick={handleDownloadModels}
                 disabled={downloading || !isTauriRuntime()}
@@ -484,7 +537,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
                 ) : (
                   <>
                     <Download className="h-4 w-4" />
-                    1-Click Download Phase 2 Pack (~680 MB)
+                    1-Click Download Missing Models (ASR + British/US TTS)
                   </>
                 )}
               </button>
@@ -645,6 +698,173 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* Step 3: British / American Voice Synthesis & Studio Export */}
+      {segments.length > 0 && (
+        <div className="rounded-2xl border border-cyan-500/30 bg-[#111622] p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
+                <Globe className="h-4 w-4 text-cyan-400" />
+                Step 3: Synthesize in British or American English &amp; Export
+              </div>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Pure-Rust Text Normalizer → Kyutai Pocket TTS INT8 (0 VRAM) → 3-Stage Isochronous
+                Timeline Aligner (≤1.25× bounded stretch).
+              </p>
+            </div>
+
+            <div className="flex rounded-xl border border-slate-800 bg-[#0b0f19] p-1 text-xs">
+              <button
+                onClick={() => {
+                  setAccentFilter("en-GB");
+                  setSelectedVoice("stuart_bell");
+                }}
+                className={`cursor-pointer rounded-lg px-3 py-1 font-semibold transition ${
+                  accentFilter === "en-GB"
+                    ? "bg-cyan-500 text-slate-950"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                British (en-GB)
+              </button>
+              <button
+                onClick={() => {
+                  setAccentFilter("en-US");
+                  setSelectedVoice("bill_boerst");
+                }}
+                className={`cursor-pointer rounded-lg px-3 py-1 font-semibold transition ${
+                  accentFilter === "en-US"
+                    ? "bg-cyan-500 text-slate-950"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                American (en-US)
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {filteredVoices.map((v) => {
+              const active = selectedVoice === v.id;
+              return (
+                <button
+                  key={v.id}
+                  onClick={() => setSelectedVoice(v.id)}
+                  className={`cursor-pointer rounded-xl border p-3 text-left transition ${
+                    active
+                      ? "border-cyan-400/70 bg-cyan-500/15"
+                      : "border-slate-800 bg-[#0b0f19] hover:border-slate-700"
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-100">{v.label}</span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                        v.license === "CC0"
+                          ? "bg-emerald-500/15 text-emerald-300"
+                          : "bg-sky-500/15 text-sky-300"
+                      }`}
+                    >
+                      {v.license}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-400">
+                    {v.regionTag} • {v.gender}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-slate-400">Export Format:</span>
+              {(
+                [
+                  { id: "wav", label: "WAV (Pure Rust)" },
+                  { id: "flac", label: "FLAC Lossless (Pure Rust)" },
+                  { id: "mp3", label: "MP3 192k (FFmpeg)" },
+                  { id: "video_remux", label: "MP4 Video Remux (FFmpeg)" },
+                ] as { id: DubExportFormat; label: string }[]
+              ).map((fmt) => (
+                <button
+                  key={fmt.id}
+                  onClick={() => setExportFormat(fmt.id)}
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                    exportFormat === fmt.id
+                      ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-200"
+                      : "border-slate-800 bg-[#0b0f19] text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {fmt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {dubResult && (
+                <button
+                  onClick={() =>
+                    daemonApi.playWavPreview(dubResult.preview_wav_path, false, true)
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                >
+                  <Play className="h-3.5 w-3.5" /> Play Dubbed Preview
+                </button>
+              )}
+
+              <button
+                onClick={handleDubAndExport}
+                disabled={dubbing || (isTauriRuntime() && !modelStatus?.all_phase3_ready)}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-5 py-2.5 text-xs font-bold text-slate-950 shadow-[0_0_24px_rgba(6,182,212,0.3)] hover:from-cyan-300 hover:to-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {dubbing ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Synthesizing ({Math.round(dubProgress?.percent ?? 0)}%)...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" />
+                    Dub &amp; Export Accent
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {dubProgress && (dubbing || dubProgress.stage === "done") && (
+            <div className="mt-3 rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+              <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                <span className="text-slate-300">{dubProgress.detail}</span>
+                <span className="font-mono text-cyan-300">
+                  {Math.round(dubProgress.percent)}%
+                </span>
+              </div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-200"
+                  style={{ width: `${Math.min(100, dubProgress.percent)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {dubResult && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3.5 py-2.5 text-[11px] text-emerald-200">
+              <span className="flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                Voice: <strong>{dubResult.voice_id}</strong> ({dubResult.voice_license}) •{" "}
+                {dubResult.segments.length} aligned segments •{" "}
+                {dubResult.overflow_count === 0
+                  ? "Zero timeline overflow conflicts"
+                  : `${dubResult.overflow_count} tight segments capped at 1.25× (trim text to tighten)`}
+              </span>
+            </div>
+          )}
         </div>
       )}
     </div>

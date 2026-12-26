@@ -1,14 +1,18 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use accentflow_ai::models::{default_models_dir, download_phase2_models, inspect_model_pack};
-use accentflow_ai::{export_segments_to_srt, transcribe_media_file};
-use accentflow_protocol::{
-    DaemonCommand, DaemonResponse, DeviceList, DiagnosticsReport, DspConfig, LiveTelemetry,
-    ModelPackStatus, StudioTranscript, TranscriptSegment, DAEMON_PIPE_NAME,
+use accentflow_ai::models::{default_models_dir, download_core_model_pack, inspect_model_pack};
+use accentflow_ai::{
+    dub_studio_segments, export_segments_to_srt, transcribe_media_file, LivePhraseEngine,
 };
-use tauri::{AppHandle, Emitter};
+use accentflow_protocol::{
+    DaemonCommand, DaemonResponse, DeviceList, DiagnosticsReport, DspConfig, DubExportFormat,
+    LivePhraseResult, LiveTelemetry, ModelPackStatus, StudioDubResult, StudioTranscript,
+    TranscriptSegment, DAEMON_PIPE_NAME,
+};
+use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -246,7 +250,7 @@ fn get_model_status() -> ModelPackStatus {
 #[tauri::command]
 async fn download_core_models(app: AppHandle) -> Result<ModelPackStatus, String> {
     let dir = default_models_dir();
-    download_phase2_models(&dir, move |ev| {
+    download_core_model_pack(&dir, move |ev| {
         let _ = app.emit("model-download-progress", ev);
     })
     .await
@@ -315,9 +319,200 @@ async fn export_transcript_srt(
     }
 }
 
+// ============================================================================
+// Phase 3: Studio British/American Dubbing & Live Phrase 1-2s Accent Mode
+// ============================================================================
+
+struct LivePhraseState(Mutex<Option<LivePhraseEngine>>);
+
+#[tauri::command]
+async fn dub_and_export_studio(
+    app: AppHandle,
+    segments: Vec<TranscriptSegment>,
+    voice_id: String,
+    glossary: Vec<(String, String)>,
+    format: DubExportFormat,
+    original_media_path: Option<String>,
+    min_duration_sec: f32,
+) -> Result<Option<StudioDubResult>, String> {
+    let (default_name, filter_name, filter_ext) = match format {
+        DubExportFormat::Wav => ("accentflow-dubbed.wav", "WAV Studio Audio", "wav"),
+        DubExportFormat::Flac => ("accentflow-dubbed.flac", "FLAC Lossless Audio", "flac"),
+        DubExportFormat::Mp3 => ("accentflow-dubbed.mp3", "MP3 Audio", "mp3"),
+        DubExportFormat::VideoRemux => ("accentflow-dubbed.mp4", "MP4 Video", "mp4"),
+    };
+
+    let out_path = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Save AccentFlow Dubbed Output")
+            .set_file_name(default_name)
+            .add_filter(filter_name, &[filter_ext])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(output_path) = out_path else {
+        return Ok(None);
+    };
+
+    let models_dir = default_models_dir();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let preview_wav = std::env::temp_dir().join(format!("accentflow-dub-preview-{ts}.wav"));
+    let orig_vid = original_media_path.map(PathBuf::from);
+
+    let res = tokio::task::spawn_blocking(move || {
+        dub_studio_segments(
+            &models_dir,
+            &segments,
+            &voice_id,
+            &glossary,
+            format,
+            &output_path,
+            &preview_wav,
+            orig_vid.as_deref(),
+            min_duration_sec,
+            |ev| {
+                let _ = app.emit("dub-progress", ev);
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Dubbing worker panicked: {e}"))??;
+
+    Ok(Some(res))
+}
+
+#[tauri::command]
+async fn play_wav_preview(
+    wav_path: String,
+    route_to_virtual: bool,
+    preview_on_speakers: bool,
+) -> Result<(), String> {
+    match send_to_daemon(DaemonCommand::InjectAudioFile {
+        wav_path,
+        route_to_virtual,
+        preview_on_speakers,
+    })
+    .await?
+    {
+        DaemonResponse::Ok { .. } => Ok(()),
+        DaemonResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response to InjectAudioFile".into()),
+    }
+}
+
+#[tauri::command]
+async fn warmup_live_phrase(state: State<'_, LivePhraseState>) -> Result<bool, String> {
+    {
+        if state.0.lock().unwrap().is_some() {
+            return Ok(true);
+        }
+    }
+    let models_dir = default_models_dir();
+    let loaded = tokio::task::spawn_blocking(move || {
+        LivePhraseEngine::load(&models_dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    *state.0.lock().unwrap() = Some(loaded);
+    Ok(true)
+}
+
+#[tauri::command]
+fn unload_live_phrase(state: State<'_, LivePhraseState>) -> bool {
+    *state.0.lock().unwrap() = None;
+    true
+}
+
+#[tauri::command]
+fn is_live_phrase_warm(state: State<'_, LivePhraseState>) -> bool {
+    state.0.lock().unwrap().is_some()
+}
+
+#[tauri::command]
+async fn live_phrase_ptt_start() -> Result<(), String> {
+    match send_to_daemon(DaemonCommand::StartPhraseCapture).await? {
+        DaemonResponse::Ok { .. } => Ok(()),
+        DaemonResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response to StartPhraseCapture".into()),
+    }
+}
+
+#[tauri::command]
+async fn live_phrase_ptt_stop(
+    state: State<'_, LivePhraseState>,
+    voice_id: String,
+    glossary: Vec<(String, String)>,
+    route_to_virtual: bool,
+    preview_on_speakers: bool,
+) -> Result<LivePhraseResult, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let in_wav = std::env::temp_dir().join(format!("accentflow-ptt-in-{ts}.wav"));
+    let out_wav = std::env::temp_dir().join(format!("accentflow-ptt-out-{ts}.wav"));
+
+    match send_to_daemon(DaemonCommand::StopPhraseCapture {
+        output_path: in_wav.to_string_lossy().to_string(),
+    })
+    .await?
+    {
+        DaemonResponse::Ok { .. } => {}
+        DaemonResponse::Error { message } => return Err(message),
+        _ => return Err("Unexpected response to StopPhraseCapture".into()),
+    }
+
+    // Ensure warm LivePhraseEngine is loaded
+    let mut engine_opt = state.0.lock().unwrap().take();
+    if engine_opt.is_none() {
+        let models_dir = default_models_dir();
+        let loaded = tokio::task::spawn_blocking(move || {
+            LivePhraseEngine::load(&models_dir).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        engine_opt = Some(loaded);
+    }
+
+    let mut engine = engine_opt.unwrap();
+    let out_wav_clone = out_wav.clone();
+    let (engine, result) = tokio::task::spawn_blocking(move || {
+        let res = engine
+            .convert_phrase_wav(&in_wav, &out_wav_clone, &voice_id, &glossary)
+            .map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&in_wav);
+        (engine, res)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Return warm engine back to state
+    *state.0.lock().unwrap() = Some(engine);
+    let phrase_res = result?;
+
+    if !phrase_res.transcript.trim().is_empty() && (route_to_virtual || preview_on_speakers) {
+        let _ = send_to_daemon(DaemonCommand::InjectAudioFile {
+            wav_path: phrase_res.wav_path.clone(),
+            route_to_virtual,
+            preview_on_speakers,
+        })
+        .await;
+    }
+
+    Ok(phrase_res)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(LivePhraseState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             daemon_ping,
             list_devices,
@@ -338,6 +533,13 @@ pub fn run() {
             pick_media_file,
             transcribe_studio_media,
             export_transcript_srt,
+            dub_and_export_studio,
+            play_wav_preview,
+            warmup_live_phrase,
+            unload_live_phrase,
+            is_live_phrase_warm,
+            live_phrase_ptt_start,
+            live_phrase_ptt_stop,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AccentFlow Studio UI");

@@ -159,6 +159,43 @@ fn handle_command(
                 },
             }
         }
+        DaemonCommand::StartPhraseCapture => {
+            let guard = engine.lock().unwrap();
+            match guard.start_phrase_capture() {
+                Ok(()) => DaemonResponse::Ok {
+                    message: "Capturing live phrase".into(),
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::StopPhraseCapture { output_path } => {
+            let guard = engine.lock().unwrap();
+            match guard.stop_phrase_capture(&output_path) {
+                Ok(n) => DaemonResponse::Ok {
+                    message: format!("Saved {n} samples to {output_path}"),
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::InjectAudioFile {
+            wav_path,
+            route_to_virtual,
+            preview_on_speakers,
+        } => {
+            let guard = engine.lock().unwrap();
+            match guard.inject_audio_file(&wav_path, route_to_virtual, preview_on_speakers) {
+                Ok(()) => DaemonResponse::Ok {
+                    message: "Injected audio playback".into(),
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         DaemonCommand::Shutdown => {
             engine.lock().unwrap().stop();
             shutdown.store(true, Ordering::SeqCst);

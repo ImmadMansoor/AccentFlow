@@ -258,6 +258,18 @@ pub enum DaemonCommand {
     ReplayMicTest {
         playback_device_id: Option<String>,
     },
+    /// Phase 3 Live Phrase Mode (1-2s): start capturing clean denoised broadcast speech
+    StartPhraseCapture,
+    /// Phase 3 Live Phrase Mode: stop capture and write a 16 kHz mono WAV ready for ASR
+    StopPhraseCapture {
+        output_path: String,
+    },
+    /// Phase 3 Live Phrase Mode: inject synthesized 24 kHz British/US audio into Virtual Mic &/or speakers
+    InjectAudioFile {
+        wav_path: String,
+        route_to_virtual: bool,
+        preview_on_speakers: bool,
+    },
     Shutdown,
 }
 
@@ -293,7 +305,9 @@ pub struct ModelPackStatus {
     pub runtime_ready: bool,
     pub vad_ready: bool,
     pub asr_ready: bool,
+    pub tts_ready: bool,
     pub all_phase2_ready: bool,
+    pub all_phase3_ready: bool,
     pub total_installed_mb: f32,
     pub assets: Vec<ModelAssetStatus>,
 }
@@ -346,4 +360,61 @@ pub struct StudioTranscript {
     pub processing_time_sec: f32,
     pub rtf: f32,
     pub segments: Vec<TranscriptSegment>,
+}
+
+// ============================================================================
+// Phase 3: Kyutai Pocket TTS Dubbing, Timeline Alignment & Live Phrase Mode
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DubExportFormat {
+    Wav,
+    Flac,
+    Mp3,
+    VideoRemux,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DubProgressEvent {
+    pub stage: String, // "loading_tts" | "synthesizing" | "aligning" | "exporting" | "done"
+    pub detail: String,
+    pub percent: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DubbedSegmentReport {
+    pub id: usize,
+    pub target_start_sec: f32,
+    pub target_end_sec: f32,
+    pub actual_start_sec: f32,
+    pub actual_end_sec: f32,
+    pub raw_tts_sec: f32,
+    pub stretch_ratio: f32,
+    pub overflow_conflict: bool,
+    pub normalized_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioDubResult {
+    pub output_path: String,
+    pub preview_wav_path: String,
+    pub voice_id: String,
+    pub voice_license: String,
+    pub total_duration_sec: f32,
+    pub processing_time_sec: f32,
+    pub overflow_count: usize,
+    pub segments: Vec<DubbedSegmentReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePhraseResult {
+    pub transcript: String,
+    pub normalized_text: String,
+    pub voice_id: String,
+    pub asr_ms: u64,
+    pub tts_ms: u64,
+    pub total_ms: u64,
+    pub audio_duration_sec: f32,
+    pub wav_path: String,
 }

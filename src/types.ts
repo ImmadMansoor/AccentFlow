@@ -259,7 +259,9 @@ export interface ModelPackStatus {
   runtime_ready: boolean;
   vad_ready: boolean;
   asr_ready: boolean;
+  tts_ready: boolean;
   all_phase2_ready: boolean;
+  all_phase3_ready: boolean;
   total_installed_mb: number;
   assets: ModelAssetStatus[];
 }
@@ -307,4 +309,50 @@ export interface StudioTranscript {
   processing_time_sec: number;
   rtf: number;
   segments: TranscriptSegment[];
+}
+
+// ============================================================================
+// Phase 3: Studio Dubbing & Live Phrase 1-2s Accent Types
+// ============================================================================
+
+export type DubExportFormat = "wav" | "flac" | "mp3" | "video_remux";
+
+export interface DubProgressEvent {
+  stage: string;
+  detail: string;
+  percent: number;
+}
+
+export interface DubbedSegmentReport {
+  id: number;
+  target_start_sec: number;
+  target_end_sec: number;
+  actual_start_sec: number;
+  actual_end_sec: number;
+  raw_tts_sec: number;
+  stretch_ratio: number;
+  overflow_conflict: boolean;
+  normalized_text: string;
+}
+
+export interface StudioDubResult {
+  output_path: string;
+  preview_wav_path: string;
+  voice_id: string;
+  voice_license: string;
+  total_duration_sec: number;
+  processing_time_sec: number;
+  overflow_count: number;
+  segments: DubbedSegmentReport[];
+}
+
+export interface LivePhraseResult {
+  transcript: string;
+  normalized_text: string;
+  voice_id: string;
+  asr_ms: number;
+  tts_ms: number;
+  total_ms: number;
+  audio_duration_sec: number;
+  wav_path: string;
 }

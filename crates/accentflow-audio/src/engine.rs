@@ -57,6 +57,7 @@ struct SharedState {
     recorder: Mutex<Option<StudioWavRecorder>>,
     mic_test_capture: Mutex<Option<MicTestBuffer>>,
     last_mic_test_audio: Mutex<Vec<f32>>,
+    phrase_capture: Mutex<Option<Vec<f32>>>,
 }
 
 struct MicTestBuffer {
@@ -82,6 +83,7 @@ impl AudioEngine {
                 recorder: Mutex::new(None),
                 mic_test_capture: Mutex::new(None),
                 last_mic_test_audio: Mutex::new(Vec::new()),
+                phrase_capture: Mutex::new(None),
             }),
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker_threads: Vec::new(),
@@ -233,6 +235,90 @@ impl AudioEngine {
             ));
         }
         spawn_test_playback(Arc::clone(&self.shared), samples, playback_device_id);
+        Ok(())
+    }
+
+    /// Phase 3 Live Phrase Mode: start capturing clean 48 kHz broadcast speech into memory.
+    pub fn start_phrase_capture(&self) -> Result<(), AudioError> {
+        {
+            let t = self.shared.telemetry.lock().unwrap();
+            if t.status != EngineStatus::Running {
+                return Err(AudioError::NotRunning);
+            }
+        }
+        *self.shared.phrase_capture.lock().unwrap() = Some(Vec::with_capacity(CANONICAL_SAMPLE_RATE as usize * 8));
+        Ok(())
+    }
+
+    /// Phase 3 Live Phrase Mode: stop capture and write the phrase to a WAV file for ASR.
+    pub fn stop_phrase_capture(&self, output_path: &str) -> Result<usize, AudioError> {
+        let samples = self
+            .shared
+            .phrase_capture
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_default();
+        let mut rec = StudioWavRecorder::create(output_path, CANONICAL_SAMPLE_RATE)
+            .map_err(|e| AudioError::Recorder(e.to_string()))?;
+        rec.write_samples(&samples)
+            .map_err(|e| AudioError::Recorder(e.to_string()))?;
+        rec.finalize()
+            .map_err(|e| AudioError::Recorder(e.to_string()))?;
+        Ok(samples.len())
+    }
+
+    /// Phase 3: play a synthesized WAV file directly to speakers and/or the selected Virtual Mic.
+    pub fn inject_audio_file(
+        &self,
+        wav_path: &str,
+        route_to_virtual: bool,
+        preview_on_speakers: bool,
+    ) -> Result<(), AudioError> {
+        let mut reader = hound::WavReader::open(wav_path)
+            .map_err(|e| AudioError::Recorder(format!("Failed to open WAV {wav_path}: {e}")))?;
+        let spec = reader.spec();
+        let samples: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Float => reader.samples::<f32>().filter_map(Result::ok).collect(),
+            hound::SampleFormat::Int => {
+                let scale = (1_i64 << (spec.bits_per_sample - 1)) as f32;
+                reader
+                    .samples::<i32>()
+                    .filter_map(Result::ok)
+                    .map(|v| v as f32 / scale)
+                    .collect()
+            }
+        };
+        if samples.is_empty() {
+            return Ok(());
+        }
+
+        let sr = spec.sample_rate;
+        let virtual_out_id = self.shared.telemetry.lock().unwrap().active_output_id.clone();
+
+        if route_to_virtual {
+            let s_clone = samples.clone();
+            let v_id = virtual_out_id;
+            thread::Builder::new()
+                .name("accentflow-inject-virtual".into())
+                .spawn(move || {
+                    let _ = wasapi::initialize_mta();
+                    let _ = play_pcm_at_rate(&s_clone, sr, v_id.as_deref());
+                })
+                .ok();
+        }
+
+        if preview_on_speakers {
+            let s_clone = samples;
+            thread::Builder::new()
+                .name("accentflow-inject-preview".into())
+                .spawn(move || {
+                    let _ = wasapi::initialize_mta();
+                    let _ = play_pcm_at_rate(&s_clone, sr, None);
+                })
+                .ok();
+        }
+
         Ok(())
     }
 }
@@ -445,6 +531,15 @@ fn run_capture_session<P: Producer<Item = f32>>(
                 if let Some(ref mut rec) = *rec_guard {
                     if rec.write_samples(&frame_480).is_ok() {
                         rec_secs = Some(rec.duration_secs());
+                    }
+                }
+            }
+
+            // Capture Live Phrase Push-to-Talk speech if active (capped at 15 seconds)
+            if let Ok(mut phrase_guard) = shared.phrase_capture.try_lock() {
+                if let Some(ref mut buf) = *phrase_guard {
+                    if buf.len() < (CANONICAL_SAMPLE_RATE as usize * 15) {
+                        buf.extend_from_slice(&frame_480);
                     }
                 }
             }
@@ -789,6 +884,71 @@ fn play_samples_once(
         if let Ok(mut t) = shared.telemetry.try_lock() {
             t.mic_test_progress = (cursor as f32 / total as f32).min(1.0);
         }
+    }
+
+    thread::sleep(Duration::from_millis(120));
+    let _ = audio_client.stop_stream();
+    Ok(())
+}
+
+fn play_pcm_at_rate(
+    samples: &[f32],
+    sample_rate: u32,
+    device_id: Option<&str>,
+) -> Result<(), AudioError> {
+    let device = find_device(&Direction::Render, device_id)?;
+    let mut audio_client = device
+        .get_iaudioclient()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+
+    let wave_format = WaveFormat::new(32, 32, &SampleType::Float, sample_rate as usize, 1, None);
+    let (def_period, _) = audio_client
+        .get_periods()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+
+    audio_client
+        .initialize_client(
+            &wave_format,
+            def_period,
+            &Direction::Render,
+            &ShareMode::Shared,
+            true,
+        )
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+
+    let event_handle = audio_client
+        .set_get_eventhandle()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    let render_client = audio_client
+        .get_audiorenderclient()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    let buffer_frames = audio_client
+        .get_bufferframecount()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))? as usize;
+
+    audio_client
+        .start_stream()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+
+    let mut cursor = 0usize;
+    while cursor < samples.len() {
+        let _ = event_handle.wait_for_event(200);
+        let padding = audio_client.get_current_padding().unwrap_or(0) as usize;
+        let avail = buffer_frames.saturating_sub(padding);
+        if avail == 0 {
+            continue;
+        }
+        let chunk = avail.min(samples.len() - cursor);
+        let mut bytes = VecDeque::with_capacity(chunk * 4);
+        for &s in &samples[cursor..cursor + chunk] {
+            for b in s.clamp(-1.0, 1.0).to_le_bytes() {
+                bytes.push_back(b);
+            }
+        }
+        render_client
+            .write_to_device_from_deque(chunk, &mut bytes, None)
+            .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+        cursor += chunk;
     }
 
     thread::sleep(Duration::from_millis(120));

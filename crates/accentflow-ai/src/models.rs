@@ -17,6 +17,36 @@ pub const SILERO_VAD_URL: &str =
 pub const PARAKEET_BASE_URL: &str =
     "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main";
 
+pub const POCKET_TTS_ONNX_BASE_URL: &str =
+    "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04";
+
+pub const POCKET_TTS_VOICES_BASE_URL: &str =
+    "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings";
+
+/// Hardcoded Commercial-Safe Voice Allowlist (CC0 & CC-BY-4.0 ONLY).
+/// All CC-BY-NC voices (e.g., `cosette` / Expresso, `jean` / EARS) are strictly excluded.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditedVoiceEntry {
+    pub id: &'static str,
+    pub accent: &'static str,
+    pub license: &'static str,
+}
+
+pub const AUDITED_VOICE_ALLOWLIST: &[AuditedVoiceEntry] = &[
+    AuditedVoiceEntry { id: "stuart_bell", accent: "en-GB", license: "CC0" },
+    AuditedVoiceEntry { id: "peter_yearsley", accent: "en-GB", license: "CC0" },
+    AuditedVoiceEntry { id: "alba", accent: "en-GB", license: "CC-BY-4.0" },
+    AuditedVoiceEntry { id: "eve", accent: "en-GB", license: "CC-BY-4.0" },
+    AuditedVoiceEntry { id: "bill_boerst", accent: "en-US", license: "CC0" },
+    AuditedVoiceEntry { id: "marius", accent: "en-US", license: "CC0" },
+    AuditedVoiceEntry { id: "jane", accent: "en-US", license: "CC-BY-4.0" },
+    AuditedVoiceEntry { id: "caro_davy", accent: "en-US", license: "CC0" },
+];
+
+pub fn lookup_audited_voice(voice_id: &str) -> Option<&'static AuditedVoiceEntry> {
+    AUDITED_VOICE_ALLOWLIST.iter().find(|v| v.id == voice_id)
+}
+
 #[derive(Debug, Error)]
 pub enum ModelError {
     #[error("HTTP download error: {0}")]
@@ -30,7 +60,6 @@ pub enum ModelError {
 }
 
 pub fn default_models_dir() -> PathBuf {
-    // Prefer workspace-local models/ during dev or AppData/AccentFlow/models in production
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("Cargo.toml").exists() || cwd.join("package.json").exists() {
             return cwd.join("models");
@@ -54,6 +83,14 @@ pub fn silero_vad_path(models_dir: &Path) -> PathBuf {
 
 pub fn parakeet_dir(models_dir: &Path) -> PathBuf {
     models_dir.join("parakeet-tdt-0.6b-v2-int8")
+}
+
+pub fn pocket_tts_dir(models_dir: &Path) -> PathBuf {
+    models_dir.join("pocket-tts-english-int8")
+}
+
+pub fn pocket_voices_dir(models_dir: &Path) -> PathBuf {
+    pocket_tts_dir(models_dir).join("voices")
 }
 
 fn file_size_if_exists(path: &Path) -> (bool, u64) {
@@ -88,6 +125,33 @@ pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
         pk_bytes += sz;
     }
 
+    let tts_dir = pocket_tts_dir(models_dir);
+    let tts_files = [
+        "bundle.json",
+        "tokenizer.model",
+        "text_conditioner.onnx",
+        "flow_lm_main_int8.onnx",
+        "flow_lm_flow_int8.onnx",
+        "mimi_decoder_int8.onnx",
+    ];
+    let mut tts_ok = true;
+    let mut tts_bytes = 0u64;
+    for f in tts_files {
+        let (exists, sz) = file_size_if_exists(&tts_dir.join(f));
+        if !exists {
+            tts_ok = false;
+        }
+        tts_bytes += sz;
+    }
+    let v_dir = pocket_voices_dir(models_dir);
+    for v in AUDITED_VOICE_ALLOWLIST {
+        let (exists, sz) = file_size_if_exists(&v_dir.join(format!("{}.safetensors", v.id)));
+        if !exists {
+            tts_ok = false;
+        }
+        tts_bytes += sz;
+    }
+
     let assets = vec![
         ModelAssetStatus {
             id: "onnxruntime_cpu".into(),
@@ -113,21 +177,31 @@ pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
             size_bytes: pk_bytes,
             expected_mb: 655.0,
         },
+        ModelAssetStatus {
+            id: "pocket_tts_int8".into(),
+            label: "Kyutai Pocket TTS Ungated INT8 + 8 Audited US/UK Voices".into(),
+            license: "MIT / CC-BY-4.0 / CC0".into(),
+            installed: tts_ok,
+            size_bytes: tts_bytes,
+            expected_mb: 165.0,
+        },
     ];
 
     let total_installed_bytes: u64 = assets.iter().map(|a| a.size_bytes).sum();
+    let all_phase2_ready = rt_ok && vad_ok && pk_ok;
     ModelPackStatus {
         models_dir: models_dir.to_string_lossy().to_string(),
         runtime_ready: rt_ok,
         vad_ready: vad_ok,
         asr_ready: pk_ok,
-        all_phase2_ready: rt_ok && vad_ok && pk_ok,
+        tts_ready: tts_ok,
+        all_phase2_ready,
+        all_phase3_ready: all_phase2_ready && tts_ok,
         total_installed_mb: total_installed_bytes as f32 / (1024.0 * 1024.0),
         assets,
     }
 }
 
-/// Download a file atomically via `.part` temp file, streaming progress and returning its SHA-256 hex digest.
 async fn download_file_atomic<F>(
     client: &reqwest::Client,
     url: &str,
@@ -195,8 +269,10 @@ where
     Ok(hash_hex)
 }
 
-/// Downloads ONNX Runtime v1.32.0 CPU DLLs, Silero VAD v5, and NVIDIA Parakeet-TDT 0.6B v2 INT8.
-pub async fn download_phase2_models<F>(
+/// Downloads the complete Core Studio Accent Pack:
+/// ONNX Runtime v1.32.0 CPU + Silero VAD v5 + Parakeet-TDT 0.6B v2 INT8 +
+/// Kyutai Pocket TTS Ungated INT8 + 8 Audited CC0/CC-BY-4.0 British & American Voices.
+pub async fn download_core_model_pack<F>(
     models_dir: &Path,
     mut on_progress: F,
 ) -> Result<ModelPackStatus, ModelError>
@@ -207,10 +283,10 @@ where
         .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
         .build()?;
 
-    let total_steps = 7usize;
+    let total_steps = 7 + 6 + AUDITED_VOICE_ALLOWLIST.len();
     let mut step = 0usize;
 
-    // 1. ONNX Runtime v1.32.0 CPU win-x64 DLL (extract onnxruntime.dll + onnxruntime_providers_shared.dll)
+    // 1. ONNX Runtime v1.32.0 CPU DLL
     let ort_dll = ort_dll_path(models_dir);
     if !file_size_if_exists(&ort_dll).0 {
         let zip_path = models_dir.join("runtime").join("ort-win-x64.zip");
@@ -261,7 +337,7 @@ where
     }
     step += 1;
 
-    // 2. Silero VAD v5 ONNX
+    // 2. Silero VAD v5
     let vad_dest = silero_vad_path(models_dir);
     if !file_size_if_exists(&vad_dest).0 {
         download_file_atomic(
@@ -278,16 +354,15 @@ where
     }
     step += 1;
 
-    // 3-7. Parakeet-TDT 0.6B v2 INT8 files
+    // 3-7. Parakeet-TDT 0.6B v2 INT8
     let pk_dir = parakeet_dir(models_dir);
     let pk_downloads = [
         ("config.json", "Parakeet Config"),
         ("vocab.txt", "Parakeet Vocabulary"),
         ("nemo128.onnx", "NeMo 128-Mel Preprocessor"),
         ("decoder_joint-model.int8.onnx", "Parakeet TDT Decoder INT8"),
-        ("encoder-model.int8.onnx", "Parakeet FastConformer Encoder INT8 (~650 MB)"),
+        ("encoder-model.int8.onnx", "Parakeet FastConformer Encoder INT8"),
     ];
-
     for (filename, label) in pk_downloads {
         let dest = pk_dir.join(filename);
         if !file_size_if_exists(&dest).0 {
@@ -307,9 +382,60 @@ where
         step += 1;
     }
 
+    // 8-13. Kyutai Pocket TTS Ungated INT8 (ZERO mimi_encoder cloning weights!)
+    let tts_dir = pocket_tts_dir(models_dir);
+    let tts_downloads = [
+        ("bundle.json", "Pocket TTS Manifest"),
+        ("tokenizer.model", "Pocket TTS SentencePiece Tokenizer"),
+        ("text_conditioner.onnx", "Pocket TTS Text Conditioner"),
+        ("flow_lm_flow_int8.onnx", "Pocket TTS Flow Head INT8"),
+        ("mimi_decoder_int8.onnx", "Pocket TTS Mimi Decoder INT8"),
+        ("flow_lm_main_int8.onnx", "Pocket TTS Flow LM Main INT8"),
+    ];
+    for (filename, label) in tts_downloads {
+        let dest = tts_dir.join(filename);
+        if !file_size_if_exists(&dest).0 {
+            let url = format!("{POCKET_TTS_ONNX_BASE_URL}/{filename}");
+            download_file_atomic(
+                &client,
+                &url,
+                &dest,
+                "pocket_tts_int8",
+                label,
+                step,
+                total_steps,
+                &mut on_progress,
+            )
+            .await?;
+        }
+        step += 1;
+    }
+
+    // 14-21. Audited Commercial-Safe Voice Embeddings ONLY (CC0 & CC-BY-4.0)
+    let v_dir = pocket_voices_dir(models_dir);
+    for v in AUDITED_VOICE_ALLOWLIST {
+        let filename = format!("{}.safetensors", v.id);
+        let dest = v_dir.join(&filename);
+        if !file_size_if_exists(&dest).0 {
+            let url = format!("{POCKET_TTS_VOICES_BASE_URL}/{filename}");
+            download_file_atomic(
+                &client,
+                &url,
+                &dest,
+                "pocket_tts_int8",
+                &format!("Audited Voice: {} ({}, {})", v.id, v.accent, v.license),
+                step,
+                total_steps,
+                &mut on_progress,
+            )
+            .await?;
+        }
+        step += 1;
+    }
+
     on_progress(DownloadProgressEvent {
         asset_id: "complete".into(),
-        asset_label: "All Phase 2 Models Ready".into(),
+        asset_label: "All Studio ASR & British/American TTS Models Ready".into(),
         bytes_downloaded: 1,
         total_bytes: 1,
         overall_percent: 100.0,
@@ -317,4 +443,29 @@ where
     });
 
     Ok(inspect_model_pack(models_dir))
+}
+
+/// Backward-compatible alias for Phase 2 callers.
+pub async fn download_phase2_models<F>(
+    models_dir: &Path,
+    on_progress: F,
+) -> Result<ModelPackStatus, ModelError>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    download_core_model_pack(models_dir, on_progress).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_allowlist_hard_bans_cc_by_nc_voices() {
+        assert!(lookup_audited_voice("cosette").is_none());
+        assert!(lookup_audited_voice("jean").is_none());
+        assert_eq!(lookup_audited_voice("stuart_bell").unwrap().license, "CC0");
+        assert_eq!(lookup_audited_voice("bill_boerst").unwrap().license, "CC0");
+        assert_eq!(lookup_audited_voice("alba").unwrap().license, "CC-BY-4.0");
+    }
 }

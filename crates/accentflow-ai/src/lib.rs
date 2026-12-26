@@ -1,25 +1,35 @@
+pub mod dubbing;
 pub mod media;
 pub mod models;
 pub mod parakeet;
+pub mod pocket_tts;
 pub mod runtime;
+pub mod text_norm;
 pub mod vad;
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
-use accentflow_protocol::{StudioTranscript, TranscriptSegment, TranscriptionProgressEvent};
+use accentflow_protocol::{
+    DubExportFormat, DubProgressEvent, LivePhraseResult, StudioDubResult, StudioTranscript,
+    TranscriptSegment, TranscriptionProgressEvent, CANONICAL_SAMPLE_RATE,
+};
 use thiserror::Error;
 
+use crate::dubbing::{
+    assemble_aligned_timeline_48k, export_dubbed_output, write_wav_file, RawSynthesizedSegment,
+};
 use crate::media::load_media_as_16k_mono;
-use crate::models::{inspect_model_pack, parakeet_dir, silero_vad_path};
+use crate::models::{inspect_model_pack, lookup_audited_voice, parakeet_dir, silero_vad_path};
 use crate::parakeet::{default_watchwords, ParakeetTdtEngine};
+use crate::pocket_tts::{PocketTtsEngine, POCKET_TTS_SAMPLE_RATE};
 use crate::runtime::ensure_ort_initialized;
 use crate::vad::segment_speech_chunks;
 
 #[derive(Debug, Error)]
 pub enum AiPipelineError {
-    #[error("Phase 2 models not downloaded yet. Click 'Download Phase 2 Pack' first.")]
+    #[error("Required models not downloaded yet. Click '1-Click Download Core Pack' first.")]
     ModelsNotReady,
     #[error(transparent)]
     Runtime(#[from] runtime::RuntimeError),
@@ -29,12 +39,13 @@ pub enum AiPipelineError {
     Vad(#[from] vad::VadError),
     #[error(transparent)]
     Parakeet(#[from] parakeet::ParakeetError),
+    #[error(transparent)]
+    PocketTts(#[from] pocket_tts::PocketTtsError),
+    #[error(transparent)]
+    Dubbing(#[from] dubbing::DubbingError),
 }
 
-/// Runs the Architecture v3.0 strict sequential `drop()` Studio Transcription Pipeline:
-/// 1. Decode media via pure-Rust `symphonia` (or FFmpeg video fallback) -> 16 kHz mono
-/// 2. Load Silero VAD v5 -> produce <= 20 s natural-pause chunks -> `drop()` VAD
-/// 3. Load Parakeet-TDT 0.6B v2 INT8 -> transcribe each chunk with global word timestamps -> `drop()` ASR
+/// Phase 2: Strict sequential `drop()` Studio Transcription Pipeline.
 pub fn transcribe_media_file<F>(
     models_dir: &Path,
     media_path: &Path,
@@ -112,7 +123,6 @@ where
         }
     }
 
-    // Strict sequential lifecycle: drop Parakeet sessions immediately after transcription
     drop(asr);
 
     let elapsed = t0.elapsed().as_secs_f32();
@@ -142,6 +152,192 @@ where
         rtf,
         segments,
     })
+}
+
+/// Phase 3: Studio Mode British / American Accent Dubbing Pipeline.
+/// Runs pure-Rust Text Normalizer -> Kyutai Pocket TTS INT8 (audited voice) ->
+/// 3-Stage Isochronous Timeline Aligner -> WAV/FLAC/MP3/Video Remux -> strict `drop()`.
+pub fn dub_studio_segments<F>(
+    models_dir: &Path,
+    segments: &[TranscriptSegment],
+    voice_id: &str,
+    glossary: &[(String, String)],
+    format: DubExportFormat,
+    output_path: &Path,
+    preview_wav_path: &Path,
+    original_video_path: Option<&Path>,
+    min_duration_sec: f32,
+    mut on_progress: F,
+) -> Result<StudioDubResult, AiPipelineError>
+where
+    F: FnMut(DubProgressEvent),
+{
+    let status = inspect_model_pack(models_dir);
+    if !status.tts_ready || !status.runtime_ready {
+        return Err(AiPipelineError::ModelsNotReady);
+    }
+    let voice_meta = lookup_audited_voice(voice_id)
+        .ok_or_else(|| pocket_tts::PocketTtsError::VoiceNotAllowed(voice_id.to_string()))?;
+
+    let t0 = Instant::now();
+    let env = ensure_ort_initialized(models_dir)?;
+
+    on_progress(DubProgressEvent {
+        stage: "loading_tts".into(),
+        detail: format!(
+            "Loading Kyutai Pocket TTS INT8 ({} — {}, {})...",
+            voice_meta.id, voice_meta.accent, voice_meta.license
+        ),
+        percent: 8.0,
+    });
+
+    let mut tts = PocketTtsEngine::load(&env, models_dir)?;
+    let mut raw_segs = Vec::with_capacity(segments.len());
+    let total = segments.len().max(1);
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let pct = 12.0 + ((idx as f32 / total as f32) * 68.0);
+        on_progress(DubProgressEvent {
+            stage: "synthesizing".into(),
+            detail: format!("Synthesizing segment {}/{} in {}...", idx + 1, total, voice_meta.accent),
+            percent: pct,
+        });
+
+        let (pcm_24k, normalized_text) = tts.synthesize(&seg.text, voice_id, glossary)?;
+        raw_segs.push(RawSynthesizedSegment {
+            id: seg.id,
+            target_start_sec: seg.start_sec,
+            target_end_sec: seg.end_sec,
+            normalized_text,
+            pcm_24k,
+        });
+    }
+
+    // Strict sequential lifecycle: drop Pocket TTS sessions immediately
+    drop(tts);
+
+    on_progress(DubProgressEvent {
+        stage: "aligning".into(),
+        detail: "Running 3-stage isochronous timeline aligner (<=1.25x bounded stretch)...".into(),
+        percent: 84.0,
+    });
+    let (timeline_48k, reports) = assemble_aligned_timeline_48k(&raw_segs, min_duration_sec)?;
+
+    on_progress(DubProgressEvent {
+        stage: "exporting".into(),
+        detail: format!("Exporting dubbed output to {}...", output_path.display()),
+        percent: 93.0,
+    });
+    export_dubbed_output(
+        format,
+        &timeline_48k,
+        output_path,
+        preview_wav_path,
+        original_video_path,
+    )?;
+
+    let total_duration_sec = timeline_48k.len() as f32 / CANONICAL_SAMPLE_RATE as f32;
+    let processing_time_sec = t0.elapsed().as_secs_f32();
+    let overflow_count = reports.iter().filter(|r| r.overflow_conflict).count();
+
+    on_progress(DubProgressEvent {
+        stage: "done".into(),
+        detail: format!(
+            "Dubbed {:.1}s audio in {:.1}s ({} overflow flags)",
+            total_duration_sec, processing_time_sec, overflow_count
+        ),
+        percent: 100.0,
+    });
+
+    Ok(StudioDubResult {
+        output_path: output_path.to_string_lossy().to_string(),
+        preview_wav_path: preview_wav_path.to_string_lossy().to_string(),
+        voice_id: voice_meta.id.to_string(),
+        voice_license: voice_meta.license.to_string(),
+        total_duration_sec,
+        processing_time_sec,
+        overflow_count,
+        segments: reports,
+    })
+}
+
+/// Persistent warm-session runner for **Live Phrase Mode (Consistent 1–2s Accent)**.
+/// Keeps Parakeet-TDT INT8 + Pocket TTS INT8 warm in RAM (~1.5 GB total, 0 MB VRAM)
+/// so each Push-to-Talk phrase converts in ~0.7–1.5 s without cold session reload!
+pub struct LivePhraseEngine {
+    asr: ParakeetTdtEngine,
+    tts: PocketTtsEngine,
+}
+
+impl LivePhraseEngine {
+    pub fn load(models_dir: &Path) -> Result<Self, AiPipelineError> {
+        let status = inspect_model_pack(models_dir);
+        if !status.all_phase3_ready {
+            return Err(AiPipelineError::ModelsNotReady);
+        }
+        let env = ensure_ort_initialized(models_dir)?;
+        let asr = ParakeetTdtEngine::load(&env, &parakeet_dir(models_dir))?;
+        let tts = PocketTtsEngine::load(&env, models_dir)?;
+        Ok(Self { asr, tts })
+    }
+
+    pub fn convert_phrase_wav(
+        &mut self,
+        captured_wav_path: &Path,
+        out_wav_path: &Path,
+        voice_id: &str,
+        glossary: &[(String, String)],
+    ) -> Result<LivePhraseResult, AiPipelineError> {
+        let t_total = Instant::now();
+        let decoded = load_media_as_16k_mono(captured_wav_path)?;
+        let chunk = vad::SpeechChunk {
+            start_sample: 0,
+            end_sample: decoded.samples_16k.len(),
+            start_sec: 0.0,
+            end_sec: decoded.duration_sec,
+        };
+
+        let t_asr = Instant::now();
+        let seg = self.asr.transcribe_chunk(
+            1,
+            &chunk,
+            &decoded.samples_16k,
+            &default_watchwords(),
+        )?;
+        let asr_ms = t_asr.elapsed().as_millis() as u64;
+
+        let transcript = seg.map(|s| s.text).unwrap_or_default();
+        if transcript.trim().is_empty() {
+            return Ok(LivePhraseResult {
+                transcript: String::new(),
+                normalized_text: String::new(),
+                voice_id: voice_id.to_string(),
+                asr_ms,
+                tts_ms: 0,
+                total_ms: t_total.elapsed().as_millis() as u64,
+                audio_duration_sec: 0.0,
+                wav_path: out_wav_path.to_string_lossy().to_string(),
+            });
+        }
+
+        let t_tts = Instant::now();
+        let (pcm_24k, normalized_text) = self.tts.synthesize(&transcript, voice_id, glossary)?;
+        let tts_ms = t_tts.elapsed().as_millis() as u64;
+
+        write_wav_file(out_wav_path, &pcm_24k, POCKET_TTS_SAMPLE_RATE)?;
+        let audio_duration_sec = pcm_24k.len() as f32 / POCKET_TTS_SAMPLE_RATE as f32;
+
+        Ok(LivePhraseResult {
+            transcript,
+            normalized_text,
+            voice_id: voice_id.to_string(),
+            asr_ms,
+            tts_ms,
+            total_ms: t_total.elapsed().as_millis() as u64,
+            audio_duration_sec,
+            wav_path: out_wav_path.to_string_lossy().to_string(),
+        })
+    }
 }
 
 /// Formats edited Studio transcript segments into a standard SubRip (`.srt`) string.

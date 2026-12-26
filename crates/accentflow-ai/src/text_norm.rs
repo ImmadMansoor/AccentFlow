@@ -1,0 +1,397 @@
+use std::collections::HashMap;
+
+/// Pure-Rust deterministic Text Normalizer (TN) between Transcript Review and Kyutai Pocket TTS.
+/// Prevents SentencePiece CALM mispronunciations on numbers, currencies, years, decimals,
+/// percentages, smart punctuation, and common tech/Indian-English acronyms (zero GPL espeak-ng!).
+pub fn normalize_for_tts(input: &str, glossary_overrides: &[(String, String)]) -> String {
+    let mut text = sanitize_punctuation(input);
+
+    // 1. Apply user-defined glossary overrides first (case-insensitive whole-word match)
+    for (from, to) in glossary_overrides {
+        if from.trim().is_empty() || to.trim().is_empty() {
+            continue;
+        }
+        text = replace_word_case_insensitive(&text, from.trim(), to.trim());
+    }
+
+    // 2. Normalize token-by-token (currencies, percentages, decimals, years, integers, acronyms)
+    let acronyms = default_acronyms();
+    let mut out_tokens = Vec::new();
+
+    for raw_tok in text.split_whitespace() {
+        let (lead, core, trail) = split_affixes(raw_tok);
+        if core.is_empty() {
+            out_tokens.push(raw_tok.to_string());
+            continue;
+        }
+
+        let expanded = if let Some(curr) = expand_currency(core) {
+            curr
+        } else if let Some(pct) = expand_percent(core) {
+            pct
+        } else if let Some(ord) = expand_ordinal(core) {
+            ord
+        } else if let Some(dec) = expand_decimal(core) {
+            dec
+        } else if let Some(num) = expand_integer_or_year(core) {
+            num
+        } else if let Some(acro) = acronyms.get(core) {
+            (*acro).to_string()
+        } else {
+            core.to_string()
+        };
+
+        out_tokens.push(format!("{lead}{expanded}{trail}"));
+    }
+
+    let joined = out_tokens.join(" ");
+    // Ensure clean capitalization & terminal punctuation for Pocket TTS EOS stability
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap();
+    let mut final_str = String::with_capacity(trimmed.len() + 2);
+    for c in first.to_uppercase() {
+        final_str.push(c);
+    }
+    final_str.push_str(chars.as_str());
+    if final_str
+        .chars()
+        .last()
+        .map(|c| c.is_alphanumeric())
+        .unwrap_or(false)
+    {
+        final_str.push('.');
+    }
+    final_str
+}
+
+fn sanitize_punctuation(s: &str) -> String {
+    s.replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201C}', '\u{201D}'], "\"")
+        .replace(['\u{2013}', '\u{2014}'], " - ")
+        .replace('\u{2026}', "...")
+        .replace(';', ",")
+        .replace(['\n', '\r', '\t'], " ")
+}
+
+fn replace_word_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let needle_lower: Vec<char> = needle.to_lowercase().chars().collect();
+    let n_len = needle_lower.len();
+    if n_len == 0 {
+        return text.to_string();
+    }
+
+    let mut i = 0;
+    while i < chars.len() {
+        let mut matched = false;
+        if i + n_len <= chars.len() {
+            let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
+            let next_ok = i + n_len == chars.len() || !chars[i + n_len].is_alphanumeric();
+            if prev_ok && next_ok {
+                let mut all_eq = true;
+                for k in 0..n_len {
+                    if chars[i + k].to_lowercase().next() != Some(needle_lower[k]) {
+                        all_eq = false;
+                        break;
+                    }
+                }
+                if all_eq {
+                    out.push_str(replacement);
+                    i += n_len;
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn split_affixes(tok: &str) -> (&str, &str, &str) {
+    let lead_end = tok
+        .find(|c: char| c.is_alphanumeric() || matches!(c, '$' | '£' | '€' | '₹'))
+        .unwrap_or(tok.len());
+    let rest = &tok[lead_end..];
+    let trail_start = rest
+        .rfind(|c: char| c.is_alphanumeric() || c == '%')
+        .map(|i| i + rest[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
+        .unwrap_or(0);
+    (&tok[..lead_end], &rest[..trail_start], &rest[trail_start..])
+}
+
+fn default_acronyms() -> HashMap<&'static str, &'static str> {
+    HashMap::from([
+        ("UPI", "U P I"),
+        ("API", "A P I"),
+        ("APIs", "A P eyes"),
+        ("SQL", "S Q L"),
+        ("CLI", "C L I"),
+        ("CPU", "C P U"),
+        ("GPU", "G P U"),
+        ("VRAM", "V RAM"),
+        ("SDK", "S D K"),
+        ("URL", "U R L"),
+        ("HTML", "H T M L"),
+        ("HTTP", "H T T P"),
+        ("HTTPS", "H T T P S"),
+        ("SSH", "S S H"),
+        ("K8s", "Kubernetes"),
+        ("k8s", "Kubernetes"),
+        ("WAV", "wave"),
+        ("FLAC", "flack"),
+        ("MP4", "M P four"),
+        ("MP3", "M P three"),
+        ("MKV", "M K V"),
+        ("ONNX", "onyx"),
+        ("AI", "A I"),
+        ("ML", "M L"),
+        ("UI", "U I"),
+        ("UX", "U X"),
+        ("OS", "O S"),
+        ("GitHub", "Git Hub"),
+    ])
+}
+
+fn expand_currency(core: &str) -> Option<String> {
+    let (unit_sing, unit_plur, rest) = if let Some(r) = core.strip_prefix('$') {
+        ("dollar", "dollars", r)
+    } else if let Some(r) = core.strip_prefix('£') {
+        ("pound", "pounds", r)
+    } else if let Some(r) = core.strip_prefix('€') {
+        ("euro", "euros", r)
+    } else if let Some(r) = core.strip_prefix('₹') {
+        ("rupee", "rupees", r)
+    } else {
+        return None;
+    };
+
+    let clean = rest.replace(',', "");
+    if clean.is_empty() {
+        return None;
+    }
+
+    if let Some((whole, frac)) = clean.split_once('.') {
+        let w = whole.parse::<u64>().ok()?;
+        let f = frac.parse::<u64>().ok()?;
+        let unit = if w == 1 { unit_sing } else { unit_plur };
+        if f == 0 {
+            return Some(format!("{} {}", number_to_words(w), unit));
+        }
+        return Some(format!(
+            "{} {} and {} cents",
+            number_to_words(w),
+            unit,
+            number_to_words(f)
+        ));
+    }
+
+    let n = clean.parse::<u64>().ok()?;
+    let unit = if n == 1 { unit_sing } else { unit_plur };
+    Some(format!("{} {}", number_to_words(n), unit))
+}
+
+fn expand_percent(core: &str) -> Option<String> {
+    let rest = core.strip_suffix('%')?;
+    let clean = rest.replace(',', "");
+    if let Some(dec) = expand_decimal(&clean) {
+        return Some(format!("{dec} percent"));
+    }
+    let n = clean.parse::<u64>().ok()?;
+    Some(format!("{} percent", number_to_words(n)))
+}
+
+fn expand_ordinal(core: &str) -> Option<String> {
+    let lower = core.to_lowercase();
+    let num_str = lower
+        .strip_suffix("st")
+        .or_else(|| lower.strip_suffix("nd"))
+        .or_else(|| lower.strip_suffix("rd"))
+        .or_else(|| lower.strip_suffix("th"))?;
+    let n = num_str.parse::<u64>().ok()?;
+    if n == 0 || n > 999 {
+        return None;
+    }
+    let exact = match n {
+        1 => "first",
+        2 => "second",
+        3 => "third",
+        4 => "fourth",
+        5 => "fifth",
+        6 => "sixth",
+        7 => "seventh",
+        8 => "eighth",
+        9 => "ninth",
+        10 => "tenth",
+        11 => "eleventh",
+        12 => "twelfth",
+        20 => "twentieth",
+        30 => "thirtieth",
+        _ => "",
+    };
+    if !exact.is_empty() {
+        return Some(exact.to_string());
+    }
+    Some(format!("{}th", number_to_words(n)))
+}
+
+fn expand_decimal(core: &str) -> Option<String> {
+    let (whole, frac) = core.split_once('.')?;
+    if whole.is_empty() || frac.is_empty() || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let w = whole.replace(',', "").parse::<u64>().ok()?;
+    let digits = frac
+        .chars()
+        .map(|c| digit_word(c))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!("{} point {}", number_to_words(w), digits))
+}
+
+fn expand_integer_or_year(core: &str) -> Option<String> {
+    let clean = core.replace(',', "");
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = clean.parse::<u64>().ok()?;
+    // Natural spoken years (1900–2099) without commas
+    if !core.contains(',') && (1900..=2099).contains(&n) {
+        let hi = n / 100;
+        let lo = n % 100;
+        if lo == 0 {
+            return Some(format!("{} hundred", number_to_words(hi)));
+        } else if hi == 20 && lo < 10 {
+            return Some(format!("two thousand {}", number_to_words(lo)));
+        } else if lo < 10 {
+            return Some(format!("{} oh {}", number_to_words(hi), number_to_words(lo)));
+        } else {
+            return Some(format!("{} {}", number_to_words(hi), number_to_words(lo)));
+        }
+    }
+    if n <= 999_999_999 {
+        Some(number_to_words(n))
+    } else {
+        None
+    }
+}
+
+fn digit_word(c: char) -> &'static str {
+    match c {
+        '0' => "zero",
+        '1' => "one",
+        '2' => "two",
+        '3' => "three",
+        '4' => "four",
+        '5' => "five",
+        '6' => "six",
+        '7' => "seven",
+        '8' => "eight",
+        '9' => "nine",
+        _ => "",
+    }
+}
+
+pub fn number_to_words(n: u64) -> String {
+    const ONES: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+
+    fn under_thousand(n: u64, parts: &mut Vec<String>) {
+        if n >= 100 {
+            parts.push(format!("{} hundred", ONES[(n / 100) as usize]));
+        }
+        let rem = n % 100;
+        if rem >= 20 {
+            let t = TENS[(rem / 10) as usize];
+            let o = rem % 10;
+            if o > 0 {
+                parts.push(format!("{t} {}", ONES[o as usize]));
+            } else {
+                parts.push(t.to_string());
+            }
+        } else if rem > 0 {
+            parts.push(ONES[rem as usize].to_string());
+        }
+    }
+
+    if n == 0 {
+        return "zero".to_string();
+    }
+
+    let mut parts = Vec::new();
+    let millions = n / 1_000_000;
+    let thousands = (n / 1_000) % 1_000;
+    let rest = n % 1_000;
+
+    if millions > 0 {
+        let mut m = Vec::new();
+        under_thousand(millions, &mut m);
+        parts.push(format!("{} million", m.join(" ")));
+    }
+    if thousands > 0 {
+        let mut t = Vec::new();
+        under_thousand(thousands, &mut t);
+        parts.push(format!("{} thousand", t.join(" ")));
+    }
+    if rest > 0 {
+        under_thousand(rest, &mut parts);
+    }
+
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_currencies_years_decimals_and_acronyms() {
+        let out = normalize_for_tts(
+            "In 2026, UPI paid ₹500 and $1,250 at 98.5% on K8s.",
+            &[],
+        );
+        assert!(out.contains("twenty twenty six"), "got: {out}");
+        assert!(out.contains("U P I"), "got: {out}");
+        assert!(out.contains("five hundred rupees"), "got: {out}");
+        assert!(out.contains("one thousand two hundred fifty dollars"), "got: {out}");
+        assert!(out.contains("ninety eight point five percent"), "got: {out}");
+        assert!(out.contains("Kubernetes"), "got: {out}");
+    }
+
+    #[test]
+    fn applies_user_glossary_overrides() {
+        let glossary = vec![("lakh".to_string(), "hundred thousand".to_string())];
+        let out = normalize_for_tts("we reached 2 lakh users", &glossary);
+        assert_eq!(out, "We reached two hundred thousand users.");
+    }
+}
