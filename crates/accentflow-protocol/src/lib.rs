@@ -187,6 +187,14 @@ pub struct LiveTelemetry {
     #[serde(default)]
     pub converted_playback_active: bool,
     #[serde(default)]
+    pub render_stream_healthy: bool,
+    #[serde(default)]
+    pub render_frames_submitted: u64,
+    #[serde(default)]
+    pub render_event_timeouts: u64,
+    #[serde(default)]
+    pub render_last_turn_peak: f32,
+    #[serde(default)]
     pub last_playback_error: Option<String>,
     pub input_rms_db: f32,
     pub output_rms_db: f32,
@@ -233,6 +241,10 @@ impl Default for LiveTelemetry {
             output_mode: OutputMode::Muted,
             output_generation: 0,
             converted_playback_active: false,
+            render_stream_healthy: false,
+            render_frames_submitted: 0,
+            render_event_timeouts: 0,
+            render_last_turn_peak: 0.0,
             last_playback_error: None,
             input_rms_db: -96.0,
             output_rms_db: -96.0,

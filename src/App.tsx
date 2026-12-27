@@ -37,6 +37,10 @@ const EMPTY_TELEMETRY: LiveTelemetry = {
   output_mode: "muted",
   output_generation: 0,
   converted_playback_active: false,
+  render_stream_healthy: false,
+  render_frames_submitted: 0,
+  render_event_timeouts: 0,
+  render_last_turn_peak: 0,
   last_playback_error: null,
   input_rms_db: -96,
   output_rms_db: -96,
@@ -106,11 +110,14 @@ export const App: React.FC = () => {
       setDspConfig(cfg);
       setTelemetry(tel);
 
-      // Auto-select virtual cable output if found and none chosen yet
+      // Auto-select stereo virtual cable output (e.g. CABLE Input over CABLE In 16ch) ONLY when unset
       setSelectedOutputId((prev) => {
         if (prev) return prev;
-        const vb = devs.outputs.find((o) => o.is_virtual_cable);
-        return vb ? vb.id : "";
+        const stereoVb = devs.outputs.find(
+          (o) => o.is_virtual_cable && !o.name.toLowerCase().includes("16ch")
+        );
+        const anyVb = stereoVb ?? devs.outputs.find((o) => o.is_virtual_cable);
+        return anyVb ? anyVb.id : "";
       });
     } catch {
       setDaemonConnected(false);

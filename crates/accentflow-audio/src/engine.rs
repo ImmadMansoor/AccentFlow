@@ -60,6 +60,8 @@ pub enum AudioError {
     StaleGeneration { expected: u64, current: u64 },
     #[error("Renderer flush acknowledgement timed out (expected generation {expected}, renderer applied {applied}); virtual transmission remains disabled until confirmed")]
     FlushTimeout { expected: u64, applied: u64 },
+    #[error("Virtual cable renderer is not healthy ({detail}); audio paused until the stream recovers")]
+    RendererUnhealthy { detail: String },
     #[error("Audio engine is not running")]
     NotRunning,
 }
@@ -108,6 +110,10 @@ struct SharedState {
     output_generation: AtomicU64,
     applied_generation: AtomicU64,
     flush_confirmed: AtomicBool,
+    render_stream_healthy: AtomicBool,
+    render_frames_submitted: AtomicU64,
+    render_event_timeouts: AtomicU64,
+    render_last_turn_peak: Mutex<f32>,
     converted_expected: AtomicBool,
     recording_dropped_frames: AtomicU64,
     recording_frames_written: AtomicU64,
@@ -225,6 +231,10 @@ impl AudioEngine {
                 output_generation: AtomicU64::new(0),
                 applied_generation: AtomicU64::new(0),
                 flush_confirmed: AtomicBool::new(true),
+                render_stream_healthy: AtomicBool::new(false),
+                render_frames_submitted: AtomicU64::new(0),
+                render_event_timeouts: AtomicU64::new(0),
+                render_last_turn_peak: Mutex::new(0.0),
                 converted_expected: AtomicBool::new(false),
                 recording_dropped_frames: AtomicU64::new(0),
                 recording_frames_written: AtomicU64::new(0),
@@ -260,6 +270,10 @@ impl AudioEngine {
         t.output_mode = self.shared.current_mode();
         t.output_generation = self.shared.current_generation();
         t.recording_dropped_frames = self.shared.recording_dropped_frames.load(Ordering::Relaxed);
+        t.render_stream_healthy = self.shared.render_stream_healthy.load(Ordering::Acquire);
+        t.render_frames_submitted = self.shared.render_frames_submitted.load(Ordering::Relaxed);
+        t.render_event_timeouts = self.shared.render_event_timeouts.load(Ordering::Relaxed);
+        t.render_last_turn_peak = *self.shared.render_last_turn_peak.lock().unwrap();
         t
     }
 
@@ -447,6 +461,9 @@ impl AudioEngine {
 
     fn stop_render_cluster(&mut self) {
         *self.enhanced_prod_slot.lock().unwrap() = None;
+        self.shared
+            .render_stream_healthy
+            .store(false, Ordering::Release);
         if let Some(cluster) = self.render_cluster.take() {
             cluster.shutdown();
         }
@@ -848,6 +865,17 @@ impl AudioEngine {
             return Err(err);
         }
 
+        if self.render_cluster.is_some()
+            && !self.shared.render_stream_healthy.load(Ordering::Acquire)
+        {
+            let err = AudioError::RendererUnhealthy {
+                detail: "WASAPI render stream not started or recovering from stall/disconnect"
+                    .into(),
+            };
+            self.shared.telemetry.lock().unwrap().last_playback_error = Some(err.to_string());
+            return Err(err);
+        }
+
         if let Some(expected) = expected_generation {
             if expected != current_gen {
                 let err = AudioError::StaleGeneration {
@@ -1112,6 +1140,7 @@ fn converted_feeder_loop(
         }
 
         shared.converted_expected.store(true, Ordering::Release);
+        *shared.render_last_turn_peak.lock().unwrap() = 0.0;
         let mut cursor = 0usize;
         while cursor < job.samples_48k.len() && !stop.load(Ordering::Relaxed) {
             if job.generation != shared.current_generation()
@@ -1447,14 +1476,19 @@ fn virtual_render_loop(
                 break;
             }
             tracing::warn!("WASAPI virtual render lost ({err}); flushing & reporting error");
-            // Advance generation on device loss so stale queued converted audio cannot replay on reconnect
-            let _ = shared.advance_generation(shared.current_mode(), true);
+            shared.render_stream_healthy.store(false, Ordering::Release);
+            // Advance generation on device loss so stale queued converted audio cannot replay on reconnect;
+            // still acknowledge software queue invalidation immediately so Mute/Stop never hang while disconnected.
+            let lost_gen = shared.advance_generation(shared.current_mode(), false);
+            shared.applied_generation.store(lost_gen, Ordering::Release);
+            shared.flush_confirmed.store(true, Ordering::Release);
             {
                 let mut t = shared.telemetry.lock().unwrap();
                 t.last_playback_error = Some(format!(
-                    "Virtual cable disconnected ({err}). Audio paused — refusing speaker fallback."
+                    "Virtual cable render interrupted ({err}). Audio paused — refusing speaker fallback."
                 ));
                 t.converted_playback_active = false;
+                t.render_stream_healthy = false;
             }
             drop(_mmcss);
             thread::sleep(Duration::from_millis(500));
@@ -1469,6 +1503,11 @@ fn run_render_session(
     enh_cons: &mut ringbuf::HeapCons<f32>,
     conv_cons: &mut ringbuf::HeapCons<f32>,
 ) -> Result<(), AudioError> {
+    shared.render_stream_healthy.store(false, Ordering::Release);
+    shared.render_frames_submitted.store(0, Ordering::Relaxed);
+    shared.render_event_timeouts.store(0, Ordering::Relaxed);
+    *shared.render_last_turn_peak.lock().unwrap() = 0.0;
+
     // STRICT explicit lookup — NEVER fall back to default speakers!
     let device = find_explicit_device(&Direction::Render, output_id)?;
     let mut audio_client = device
@@ -1507,32 +1546,55 @@ fn run_render_session(
         .map_err(|e| AudioError::Wasapi(e.to_string()))? as usize;
 
     let render_latency_ms = (def_period as f32 / 10_000.0).max(10.0);
-    {
-        let mut t = shared.telemetry.lock().unwrap();
-        t.render_sample_rate = render_sr;
-        t.wasapi_render_latency_ms = render_latency_ms;
-        t.last_playback_error = None;
-    }
+    let bytes_per_sample = (bits_per_sample / 8).max(1) as usize;
+    let period_ms = ((def_period as u64) / 10_000).clamp(10, 25);
+    // Pace event wait to device period (2x period, 20–50 ms) so timeout fallback never starves a 10 ms buffer.
+    let event_wait_ms = (period_ms * 2).clamp(20, 50) as u32;
+    const MAX_CONSECUTIVE_STALLED_WAITS: u32 = 25;
 
     let mut mixer = ExclusiveOutputMixer::new(render_sr).map_err(AudioError::Resampler)?;
     let init_mode = shared.current_mode();
     let init_gen = shared.current_generation();
     mixer.flush_all(enh_cons, conv_cons, init_mode, init_gen);
-    shared
-        .applied_generation
-        .store(mixer.applied_generation(), Ordering::Release);
-    shared.flush_confirmed.store(true, Ordering::Release);
+
+    // Pre-fill the WASAPI render buffer with silence BEFORE `start_stream()` (per Microsoft
+    // IAudioClient::Start guidance) to prevent startup glitches and initial VB-Cable stalls.
+    let mut prefill_silence = VecDeque::from(vec![0u8; buffer_frames * channels * bytes_per_sample]);
+    render_client
+        .write_to_device_from_deque(buffer_frames, &mut prefill_silence, None)
+        .map_err(|e| AudioError::Wasapi(format!("initial prefill write failed: {e}")))?;
 
     audio_client
         .start_stream()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
 
+    // Publish initial flush acknowledgement & stream health ONLY AFTER prefill + start_stream succeed!
+    shared
+        .applied_generation
+        .store(mixer.applied_generation(), Ordering::Release);
+    shared.flush_confirmed.store(true, Ordering::Release);
+    shared.render_stream_healthy.store(true, Ordering::Release);
+    shared
+        .render_frames_submitted
+        .fetch_add(buffer_frames as u64, Ordering::Relaxed);
+    {
+        let mut t = shared.telemetry.lock().unwrap();
+        t.render_sample_rate = render_sr;
+        t.wasapi_render_latency_ms = render_latency_ms;
+        t.last_playback_error = None;
+        t.render_stream_healthy = true;
+    }
+
     let mut rendered_mono: Vec<f32> = Vec::with_capacity(buffer_frames.max(1024));
     let mut render_bytes: Vec<u8> = Vec::with_capacity(buffer_frames * channels * 4);
+    let mut consecutive_stalled_waits: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        if event_handle.wait_for_event(100).is_err() {
-            // Still acknowledge generation changes promptly even if WASAPI event timed out
+        let timed_out = event_handle.wait_for_event(event_wait_ms).is_err();
+        if timed_out {
+            shared.render_event_timeouts.fetch_add(1, Ordering::Relaxed);
+            // Acknowledge software queue flush immediately even if the event timed out,
+            // then fall through to a real `get_current_padding()` check rather than skipping writes!
             let mode = shared.current_mode();
             let gen = shared.current_generation();
             if gen != mixer.applied_generation() {
@@ -1540,12 +1602,25 @@ fn run_render_session(
                 shared.applied_generation.store(gen, Ordering::Release);
                 shared.flush_confirmed.store(true, Ordering::Release);
             }
-            continue;
         }
 
-        let padding = audio_client.get_current_padding().unwrap_or(0) as usize;
+        // Propagate padding query errors directly into stream recovery (never hide with unwrap_or(0)!)
+        let padding = audio_client
+            .get_current_padding()
+            .map_err(|e| AudioError::Wasapi(format!("get_current_padding failed: {e}")))?
+            as usize;
         let frames_needed = buffer_frames.saturating_sub(padding);
         if frames_needed == 0 {
+            if timed_out {
+                consecutive_stalled_waits += 1;
+                if consecutive_stalled_waits >= MAX_CONSECUTIVE_STALLED_WAITS {
+                    shared.render_stream_healthy.store(false, Ordering::Release);
+                    let _ = audio_client.stop_stream();
+                    return Err(AudioError::Wasapi(format!(
+                        "WASAPI render stalled: zero buffer progress across {consecutive_stalled_waits} consecutive period waits"
+                    )));
+                }
+            }
             continue;
         }
 
@@ -1562,6 +1637,40 @@ fn run_render_session(
             frames_needed,
             &mut rendered_mono,
         );
+
+        render_bytes.clear();
+        let mut step_peak = 0.0_f32;
+        for &s in &rendered_mono {
+            let abs_s = s.abs();
+            if abs_s > step_peak {
+                step_peak = abs_s;
+            }
+            for _ in 0..channels {
+                encode_sample(&mut render_bytes, s, bytes_per_sample, is_float);
+            }
+        }
+
+        let mut deque: VecDeque<u8> = render_bytes.iter().copied().collect();
+        render_client
+            .write_to_device_from_deque(frames_needed, &mut deque, None)
+            .map_err(|e| {
+                shared.render_stream_healthy.store(false, Ordering::Release);
+                AudioError::Wasapi(format!("write_to_device_from_deque failed: {e}"))
+            })?;
+
+        // Only update health, write progress, and playback telemetry AFTER device write succeeds!
+        consecutive_stalled_waits = 0;
+        shared.render_stream_healthy.store(true, Ordering::Release);
+        shared
+            .render_frames_submitted
+            .fetch_add(frames_needed as u64, Ordering::Relaxed);
+        if mode == OutputMode::Converted && step_peak > 0.0 {
+            if let Ok(mut peak_guard) = shared.render_last_turn_peak.try_lock() {
+                if step_peak > *peak_guard {
+                    *peak_guard = step_peak;
+                }
+            }
+        }
         shared
             .applied_generation
             .store(mixer.applied_generation(), Ordering::Release);
@@ -1574,22 +1683,11 @@ fn run_render_session(
             t.asrc_ppm_offset = step.asrc_ppm_offset;
             t.xrun_count += step.xruns_added;
             t.converted_playback_active = step.converted_active;
+            t.render_stream_healthy = true;
         }
-
-        render_bytes.clear();
-        let bytes_per_sample = (bits_per_sample / 8).max(1) as usize;
-        for &s in &rendered_mono {
-            for _ in 0..channels {
-                encode_sample(&mut render_bytes, s, bytes_per_sample, is_float);
-            }
-        }
-
-        let mut deque: VecDeque<u8> = render_bytes.iter().copied().collect();
-        render_client
-            .write_to_device_from_deque(frames_needed, &mut deque, None)
-            .map_err(|e| AudioError::Wasapi(e.to_string()))?;
     }
 
+    shared.render_stream_healthy.store(false, Ordering::Release);
     let _ = audio_client.stop_stream();
     Ok(())
 }
@@ -1928,6 +2026,17 @@ mod tests {
         assert!(matches!(
             resolve_local_preview_device(Some("unplugged-headset-id-9999"), None),
             Err(AudioError::DeviceNotFound(_))
+        ));
+
+        // 5. Stereo CABLE Input is preferred over CABLE In 16ch for auto-selection
+        assert!(crate::devices::is_preferred_stereo_virtual_cable(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+        assert!(!crate::devices::is_preferred_stereo_virtual_cable(
+            "CABLE In 16ch (VB-Audio Virtual Cable)"
+        ));
+        assert!(is_virtual_cable_name(
+            "CABLE In 16ch (VB-Audio Virtual Cable)"
         ));
     }
 

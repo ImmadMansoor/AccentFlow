@@ -15,6 +15,13 @@ pub fn is_virtual_cable_name(name: &str) -> bool {
         || lower.contains("pipewire")
 }
 
+/// Prefer standard stereo virtual cable endpoints (`CABLE Input`) over multi-channel variants
+/// (`CABLE In 16ch`) when auto-selecting an unset output. Explicit user choices are always preserved.
+pub fn is_preferred_stereo_virtual_cable(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    is_virtual_cable_name(name) && !lower.contains("16ch")
+}
+
 fn inspect_device(
     device: &wasapi::Device,
     default_id: Option<&str>,
@@ -88,7 +95,8 @@ pub fn build_diagnostics(
     let vb_out = list
         .outputs
         .iter()
-        .find(|d| d.is_virtual_cable);
+        .find(|d| is_preferred_stereo_virtual_cable(&d.name))
+        .or_else(|| list.outputs.iter().find(|d| d.is_virtual_cable));
 
     let selected_out = active_output_id
         .and_then(|id| list.outputs.iter().find(|d| d.id == id))

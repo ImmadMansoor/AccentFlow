@@ -53,6 +53,10 @@ export interface LiveTelemetry {
   output_mode: OutputMode;
   output_generation: number;
   converted_playback_active: boolean;
+  render_stream_healthy?: boolean;
+  render_frames_submitted?: number;
+  render_event_timeouts?: number;
+  render_last_turn_peak?: number;
   last_playback_error: string | null;
   input_rms_db: number;
   output_rms_db: number;
