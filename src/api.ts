@@ -9,6 +9,7 @@ import type {
   DubProgressEvent,
   HandsFreeClauseEvent,
   HandsFreeLifecycleState,
+  HandsFreeSessionSnapshot,
   LivePhraseResult,
   LiveTelemetry,
   ModelPackStatus,
@@ -143,12 +144,18 @@ export const daemonApi = {
   isHandsFreeLiveRunning: () => invoke<boolean>("is_handsfree_live_running"),
   getHandsFreeLiveState: () =>
     invoke<HandsFreeLifecycleState>("get_handsfree_live_state"),
+  getHandsFreeSessionSnapshot: () =>
+    invoke<HandsFreeSessionSnapshot>("get_handsfree_session_snapshot"),
   onHandsFreeClause: (cb: (ev: HandsFreeClauseEvent) => void): Promise<UnlistenFn> =>
     listen<HandsFreeClauseEvent>("handsfree-live-event", (e) => cb(e.payload)),
   onHandsFreeState: (
     cb: (state: HandsFreeLifecycleState) => void
   ): Promise<UnlistenFn> =>
     listen<HandsFreeLifecycleState>("handsfree-live-state", (e) => cb(e.payload)),
+  onHandsFreeSnapshot: (
+    cb: (snapshot: HandsFreeSessionSnapshot) => void
+  ): Promise<UnlistenFn> =>
+    listen<HandsFreeSessionSnapshot>("handsfree-live-snapshot", (e) => cb(e.payload)),
   onHandsFreeWarning: (cb: (msg: string) => void): Promise<UnlistenFn> =>
     listen<string>("handsfree-live-warning", (e) => cb(e.payload)),
   onHandsFreeError: (cb: (msg: string) => void): Promise<UnlistenFn> =>

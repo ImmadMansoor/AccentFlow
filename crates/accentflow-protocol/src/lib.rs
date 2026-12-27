@@ -574,6 +574,26 @@ impl Default for HandsFreeLifecycleState {
     }
 }
 
+/// Authoritative backend snapshot of the active Hands-Free session (lifecycle + confirmed routing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandsFreeSessionSnapshot {
+    pub state: HandsFreeLifecycleState,
+    pub voice_id: Option<String>,
+    pub route_to_virtual: bool,
+    pub preview_on_speakers: bool,
+}
+
+impl Default for HandsFreeSessionSnapshot {
+    fn default() -> Self {
+        Self {
+            state: HandsFreeLifecycleState::Idle,
+            voice_id: None,
+            route_to_virtual: false,
+            preview_on_speakers: false,
+        }
+    }
+}
+
 /// Real-time telemetry event emitted per clause in Gate 2 Hands-Free Live Streaming Mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandsFreeClauseEvent {
@@ -585,9 +605,16 @@ pub struct HandsFreeClauseEvent {
     pub input_duration_sec: f32,
     pub output_duration_sec: f32,
     pub asr_ms: u64,
-    pub tts_first_chunk_ms: u64,
+    #[serde(default)]
+    pub tts_first_chunk_ms: Option<u64>,
+    #[serde(default)]
+    pub first_audio_from_start_ms: Option<u64>,
     pub tts_total_ms: u64,
     pub cumulative_backlog_sec: f32,
     pub backlog_warning: bool,
     pub playback_error: Option<String>,
+    #[serde(default)]
+    pub route_to_virtual: bool,
+    #[serde(default)]
+    pub preview_on_speakers: bool,
 }

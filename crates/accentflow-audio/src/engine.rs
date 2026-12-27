@@ -20,6 +20,7 @@ use wasapi::{
     get_default_device, Device, DeviceCollection, Direction, SampleType, ShareMode, WaveFormat,
 };
 
+use crate::devices::is_virtual_cable_name;
 use crate::mixer::{
     ExclusiveOutputMixer, StreamingToCanonicalResampler, CONVERTED_RINGBUF_CAPACITY_SAMPLES,
     RINGBUF_CAPACITY_SAMPLES,
@@ -948,13 +949,32 @@ impl AudioEngine {
         }
 
         if preview_on_speakers {
+            let active_call_out = self
+                .render_cluster
+                .as_ref()
+                .map(|c| c.output_id.clone())
+                .or_else(|| self.shared.telemetry.lock().unwrap().active_output_id.clone());
+            // Synchronously resolve & validate local listening endpoint BEFORE spawning playback so
+            // Practice / Monitor / Replay NEVER route to a virtual cable (even if Windows default
+            // speakers is set to CABLE Input!).
+            let (validated_id, _validated_device) =
+                resolve_local_preview_device(None, active_call_out.as_deref()).map_err(|e| {
+                    self.shared.telemetry.lock().unwrap().last_playback_error = Some(e.to_string());
+                    e
+                })?;
+
             let shared_preview = Arc::clone(&self.shared);
             let s_clone = mono;
             thread::Builder::new()
                 .name("accentflow-inject-preview".into())
                 .spawn(move || {
                     let _ = wasapi::initialize_mta();
-                    if let Err(err) = play_pcm_on_default_speakers(&s_clone, sr) {
+                    if let Err(err) = play_pcm_on_validated_local_endpoint(
+                        &s_clone,
+                        sr,
+                        &validated_id,
+                        active_call_out.as_deref(),
+                    ) {
                         tracing::warn!("Local speaker preview failed: {err}");
                         if let Ok(mut t) = shared_preview.telemetry.lock() {
                             t.last_playback_error =
@@ -992,6 +1012,51 @@ fn find_explicit_device(direction: &Direction, target_id: &str) -> Result<Device
     Err(AudioError::DeviceNotFound(format!(
         "Device '{target_id}' is missing or disconnected (refusing fallback to default speakers)"
     )))
+}
+
+/// Pure endpoint safety check for ALL local speaker/headphone monitoring, replay, and mic-test paths.
+/// Prevents Practice mode or local monitoring from accidentally opening a Virtual Cable (e.g. when
+/// VB-Cable's installer set `CABLE Input` as the Windows Default Playback device) and prevents
+/// doubling audio onto the active virtual call destination.
+pub fn validate_local_preview_endpoint(
+    endpoint_id: &str,
+    endpoint_name: &str,
+    active_call_output_id: Option<&str>,
+) -> Result<(), AudioError> {
+    if endpoint_id.trim().is_empty() {
+        return Err(AudioError::DeviceNotFound(
+            "Local preview audio device ID is empty".into(),
+        ));
+    }
+    if active_call_output_id
+        .filter(|id| !id.trim().is_empty())
+        .is_some_and(|call_id| call_id == endpoint_id)
+    {
+        return Err(AudioError::RoutingConflict(format!(
+            "Local speaker preview device '{endpoint_name}' is the same endpoint as your Virtual Microphone call cable. Change Windows Default Playback to physical headphones/speakers so private preview cannot leak into calls."
+        )));
+    }
+    if is_virtual_cable_name(endpoint_name) {
+        return Err(AudioError::RoutingConflict(format!(
+            "Refusing local speaker preview on virtual audio device '{endpoint_name}'. Switch Windows Default Playback to your physical headphones or speakers."
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves the requested (or default) local listening render endpoint, verifies it is NOT a
+/// virtual cable or the active call destination, and returns `(validated_id, device)`.
+fn resolve_local_preview_device(
+    requested_id: Option<&str>,
+    active_call_output_id: Option<&str>,
+) -> Result<(String, Device), AudioError> {
+    let device = find_default_or_explicit_device(&Direction::Render, requested_id)?;
+    let id = device
+        .get_id()
+        .map_err(|e| AudioError::Wasapi(format!("Could not read preview device ID: {e}")))?;
+    let name = device.get_friendlyname().unwrap_or_else(|_| id.clone());
+    validate_local_preview_endpoint(&id, &name, active_call_output_id)?;
+    Ok((id, device))
 }
 
 /// Device lookup for capture microphone or local headphone/speaker preview where system default is valid.
@@ -1561,7 +1626,9 @@ fn play_samples_once(
     samples_48k: &[f32],
     playback_device_id: Option<&str>,
 ) -> Result<(), AudioError> {
-    let device = find_default_or_explicit_device(&Direction::Render, playback_device_id)?;
+    let active_call_out = shared.telemetry.lock().unwrap().active_output_id.clone();
+    let (_id, device) =
+        resolve_local_preview_device(playback_device_id, active_call_out.as_deref())?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
@@ -1633,10 +1700,15 @@ fn play_samples_once(
     Ok(())
 }
 
-/// Local speaker/headphone monitor preview ONLY (never used for virtual cable routing).
-fn play_pcm_on_default_speakers(samples: &[f32], sample_rate: u32) -> Result<(), AudioError> {
-    let device = get_default_device(&Direction::Render)
-        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+/// Local speaker/headphone monitor preview ONLY (explicitly validated against virtual cables).
+fn play_pcm_on_validated_local_endpoint(
+    samples: &[f32],
+    sample_rate: u32,
+    validated_device_id: &str,
+    active_call_output_id: Option<&str>,
+) -> Result<(), AudioError> {
+    let (_id, device) =
+        resolve_local_preview_device(Some(validated_device_id), active_call_output_id)?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
@@ -1818,6 +1890,45 @@ mod tests {
         let _ = wasapi::initialize_mta();
         assert!(find_explicit_device(&Direction::Render, "").is_err());
         assert!(find_explicit_device(&Direction::Render, "nonexistent-cable-id-12345").is_err());
+    }
+
+    #[test]
+    fn local_preview_validator_rejects_virtual_cable_and_call_destination_and_unplugged_device() {
+        let _ = wasapi::initialize_mta();
+
+        // 1. Default set to VB-Cable (even while cable is muted / active_call_output_id is None)
+        assert!(matches!(
+            validate_local_preview_endpoint(
+                "{0.0.0.00000000}.{cable-1}",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                None
+            ),
+            Err(AudioError::RoutingConflict(_))
+        ));
+
+        // 2. Endpoint matching active call destination is rejected even if name is generic
+        assert!(matches!(
+            validate_local_preview_endpoint(
+                "{0.0.0.00000000}.{custom-call-out}",
+                "Custom Call Bus",
+                Some("{0.0.0.00000000}.{custom-call-out}")
+            ),
+            Err(AudioError::RoutingConflict(_))
+        ));
+
+        // 3. Physical speakers/headphones distinct from call cable are accepted
+        assert!(validate_local_preview_endpoint(
+            "{0.0.0.00000000}.{speakers-1}",
+            "Speakers (Realtek(R) Audio)",
+            Some("{0.0.0.00000000}.{cable-1}")
+        )
+        .is_ok());
+
+        // 4. Unplugged explicit headset fails with DeviceNotFound (never falls back silently)
+        assert!(matches!(
+            resolve_local_preview_device(Some("unplugged-headset-id-9999"), None),
+            Err(AudioError::DeviceNotFound(_))
+        ));
     }
 
     #[test]

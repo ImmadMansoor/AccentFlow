@@ -19,17 +19,24 @@ import {
 import { daemonApi, isTauriRuntime } from "../api";
 import {
   AUDITED_VOICES,
+  type DeviceList,
   type HandsFreeClauseEvent,
-  type HandsFreeLifecycleState,
+  type HandsFreeSessionSnapshot,
+  type LiveDestination,
   type LivePhraseResult,
   type LiveTelemetry,
   type OutputMode,
 } from "../types";
 
 interface Props {
+  isActiveTab: boolean;
   downloads: ModelDownloads;
+  devices: DeviceList;
   telemetry: LiveTelemetry;
   selectedOutputId: string;
+  handsFreeSnapshot: HandsFreeSessionSnapshot;
+  handsFreeSnapshotKnown: boolean;
+  onRefreshHandsFreeSnapshot: () => Promise<void>;
   onSetOutputMode: (mode: OutputMode, outputId?: string | null) => Promise<void>;
   onCancelPlayback: () => Promise<void>;
 }
@@ -39,23 +46,27 @@ type PttPhase = "idle" | "starting" | "recording" | "finishing";
 const MAX_PHRASE_SECS = 15;
 
 export const LivePhraseView: React.FC<Props> = ({
+  isActiveTab,
   downloads,
+  devices,
   telemetry,
   selectedOutputId,
+  handsFreeSnapshot,
+  handsFreeSnapshotKnown,
+  onRefreshHandsFreeSnapshot,
   onSetOutputMode,
   onCancelPlayback,
 }) => {
   const [accentFilter, setAccentFilter] = useState<"en-GB" | "en-US">("en-GB");
   const [selectedVoice, setSelectedVoice] = useState<string>("stuart_bell");
-  const [routeToVirtual, setRouteToVirtual] = useState<boolean>(false);
-  const [previewOnSpeakers, setPreviewOnSpeakers] = useState<boolean>(true);
+  const [destination, setDestination] = useState<LiveDestination>("practice");
+  // Live Call monitoring stays OFF by default to prevent laptop speaker-to-mic echo.
+  const [monitorOnHeadphones, setMonitorOnHeadphones] = useState<boolean>(false);
 
   const { modelStatus, downloading, download } = downloads;
 
   const [engineWarm, setEngineWarm] = useState(false);
   const [warming, setWarming] = useState(false);
-  const [handsFreeState, setHandsFreeState] =
-    useState<HandsFreeLifecycleState>("idle");
   const [handsFreeWarning, setHandsFreeWarning] = useState<string | null>(null);
   const [handsFreeClauses, setHandsFreeClauses] = useState<HandsFreeClauseEvent[]>([]);
   const [pttPhase, setPttPhase] = useState<PttPhase>("idle");
@@ -63,11 +74,15 @@ export const LivePhraseView: React.FC<Props> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [history, setHistory] = useState<LivePhraseResult[]>([]);
 
+  const handsFreeState = handsFreeSnapshot.state;
   const handsFreeActive = handsFreeState !== "idle";
   const handsFreeRunning = handsFreeState === "running";
   const handsFreeUnconfirmed = handsFreeState === "stop_unconfirmed";
   const handsFreeTransitioning =
     handsFreeState === "starting" || handsFreeState === "stopping";
+
+  const routeToVirtual = destination === "live_call";
+  const previewOnSpeakers = destination === "practice" ? true : monitorOnHeadphones;
 
   // Fix B: Synchronous ref-backed PTT state machine (eliminates quick-click & async start races)
   const phaseRef = useRef<PttPhase>("idle");
@@ -84,33 +99,41 @@ export const LivePhraseView: React.FC<Props> = ({
   const voices = AUDITED_VOICES.filter((v) => v.accent === accentFilter);
   const engineRunning =
     telemetry.status === "running" || telemetry.status === "recovering_hot_plug";
-  const hasExplicitVirtualCable = Boolean(selectedOutputId || telemetry.active_output_id);
+  const activeCableId = selectedOutputId || telemetry.active_output_id || "";
+  const hasExplicitVirtualCable = Boolean(activeCableId);
+  const activeCableName =
+    devices.outputs.find((o) => o.id === activeCableId)?.name ??
+    (activeCableId ? "Selected Virtual Cable" : "None detected");
   const virtualModeConflict =
     routeToVirtual && telemetry.output_mode !== "converted";
 
   const refreshState = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [warm, hfState] = await Promise.all([
+      const [warm] = await Promise.all([
         daemonApi.isLivePhraseWarm(),
-        daemonApi.getHandsFreeLiveState(),
+        onRefreshHandsFreeSnapshot(),
       ]);
       setEngineWarm(warm);
-      setHandsFreeState(hfState);
     } catch (e) {
       setErrorMsg(String(e));
     }
-  }, []);
+  }, [onRefreshHandsFreeSnapshot]);
 
   useEffect(() => {
     refreshState();
   }, [refreshState]);
 
   useEffect(() => {
+    if (handsFreeState === "idle") {
+      setHandsFreeWarning(null);
+    }
+  }, [handsFreeState]);
+
+  useEffect(() => {
     if (!isTauriRuntime()) return;
 
     let unlistenHf: (() => void) | undefined;
-    let unlistenHfState: (() => void) | undefined;
     let unlistenHfWarn: (() => void) | undefined;
     let unlistenHfErr: (() => void) | undefined;
     daemonApi
@@ -122,17 +145,6 @@ export const LivePhraseView: React.FC<Props> = ({
       })
       .then((fn) => {
         unlistenHf = fn;
-      });
-    // Derive running/starting/stopping/idle strictly from confirmed backend worker transitions!
-    daemonApi
-      .onHandsFreeState((st) => {
-        setHandsFreeState(st);
-        if (st === "idle") {
-          setHandsFreeWarning(null);
-        }
-      })
-      .then((fn) => {
-        unlistenHfState = fn;
       });
     // Recoverable overload drops show a warning banner WITHOUT flipping the Stop control to Start!
     daemonApi
@@ -151,7 +163,6 @@ export const LivePhraseView: React.FC<Props> = ({
       });
     return () => {
       unlistenHf?.();
-      unlistenHfState?.();
       unlistenHfWarn?.();
       unlistenHfErr?.();
     };
@@ -221,7 +232,13 @@ export const LivePhraseView: React.FC<Props> = ({
     }
   }, [setPhaseSync]);
 
-  // Auto-cancel an in-progress hold on window blur or component teardown (never transmit stale take)
+  // Auto-cancel an in-progress hold on window blur, tab switch, or teardown (never transmit stale take)
+  useEffect(() => {
+    if (!isActiveTab) {
+      void cancelActiveTake();
+    }
+  }, [isActiveTab, cancelActiveTake]);
+
   useEffect(() => {
     const onBlur = () => {
       void cancelActiveTake();
@@ -267,13 +284,63 @@ export const LivePhraseView: React.FC<Props> = ({
     }
   };
 
+  const handleSelectDestination = async (next: LiveDestination) => {
+    if (switchingMode || handsFreeTransitioning) return;
+    setErrorMsg(null);
+
+    // Leaving Live Call invalidates any held take, stops active Hands-Free, and flushes/mutes the cable.
+    await cancelActiveTake();
+    if (handsFreeActive) {
+      if (!isTauriRuntime()) return;
+      setSwitchingMode(true);
+      try {
+        await daemonApi.stopHandsFreeLiveAccent();
+        await onRefreshHandsFreeSnapshot();
+      } catch (e) {
+        setErrorMsg(`Could not stop active Hands-Free session before switching destination: ${e}`);
+        await onRefreshHandsFreeSnapshot().catch(() => {});
+        setSwitchingMode(false);
+        return;
+      } finally {
+        setSwitchingMode(false);
+      }
+    }
+
+    setDestination(next);
+    if (!isTauriRuntime() || !engineRunning) return;
+
+    setSwitchingMode(true);
+    try {
+      if (next === "practice") {
+        if (telemetry.output_mode !== "muted") {
+          await onSetOutputMode("muted");
+        }
+      } else {
+        if (!hasExplicitVirtualCable) {
+          setErrorMsg(
+            "No Virtual Microphone (VB-Cable) detected. Install VB-Cable and click Refresh in Broadcast Mic to use Live Call mode."
+          );
+          return;
+        }
+        await onSetOutputMode("converted", activeCableId);
+      }
+    } catch (e) {
+      setErrorMsg(
+        next === "live_call"
+          ? `Could not switch Virtual Cable to Live Call mode: ${e}`
+          : `Could not mute Virtual Cable for Practice mode: ${e}`
+      );
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
+
   const handleSwitchVirtualToConverted = async () => {
     if (!isTauriRuntime() || switchingMode) return;
     setErrorMsg(null);
     setSwitchingMode(true);
     try {
-      await onSetOutputMode("converted", selectedOutputId || telemetry.active_output_id || null);
-      setRouteToVirtual(true);
+      await onSetOutputMode("converted", activeCableId || null);
     } catch (e) {
       setErrorMsg(`Could not switch virtual cable to Converted mode: ${e}`);
     } finally {
@@ -282,29 +349,26 @@ export const LivePhraseView: React.FC<Props> = ({
   };
 
   const handleToggleHandsFree = async () => {
-    if (!isTauriRuntime() || handsFreeTransitioning) return;
+    if (!isTauriRuntime() || handsFreeTransitioning || switchingMode) return;
     setErrorMsg(null);
     setHandsFreeWarning(null);
     try {
       if (handsFreeRunning || handsFreeUnconfirmed) {
-        setHandsFreeState("stopping");
-        const nextState = await daemonApi.stopHandsFreeLiveAccent();
-        setHandsFreeState(nextState);
+        await daemonApi.stopHandsFreeLiveAccent();
+        await onRefreshHandsFreeSnapshot();
       } else {
-        if (!routeToVirtual && !previewOnSpeakers) {
-          setErrorMsg(
-            "Enable either 'Hear Output on Headphones / Speakers' or 'Inject into Virtual Mic' before starting Hands-Free Live Mode."
-          );
+        if (!handsFreeSnapshotKnown) {
+          setErrorMsg("Waiting to confirm backend Hands-Free state before starting.");
+          await onRefreshHandsFreeSnapshot();
           return;
         }
         if (routeToVirtual && telemetry.output_mode !== "converted") {
           setErrorMsg(
-            "Switch Virtual Cable Output Mode to 'Converted Accent' before starting virtual Hands-Free Live Mode (or uncheck Virtual Mic for local speaker preview while muted)."
+            "Live Call route is not confirmed on the Virtual Cable yet. Switch the cable to Converted Accent first (or choose Practice mode)."
           );
           return;
         }
-        setHandsFreeState("starting");
-        const nextState = await daemonApi.startHandsFreeLiveAccent(
+        await daemonApi.startHandsFreeLiveAccent(
           selectedVoice,
           [
             ["UPI", "U P I"],
@@ -315,17 +379,11 @@ export const LivePhraseView: React.FC<Props> = ({
           previewOnSpeakers
         );
         setEngineWarm(true);
-        setHandsFreeState(nextState);
+        await onRefreshHandsFreeSnapshot();
       }
     } catch (e) {
       setErrorMsg(`Hands-Free toggle failed: ${e}`);
-      try {
-        const confirmed = await daemonApi.getHandsFreeLiveState();
-        setHandsFreeState(confirmed);
-      } catch {
-        // Never assume Idle without backend confirmation; keep Retry Stop available to reconcile.
-        setHandsFreeState("stop_unconfirmed");
-      }
+      await onRefreshHandsFreeSnapshot().catch(() => {});
     }
   };
 
@@ -334,7 +392,13 @@ export const LivePhraseView: React.FC<Props> = ({
     setErrorMsg(null);
     setSwitchingMode(true);
     try {
+      await cancelActiveTake();
+      if (handsFreeActive) {
+        await daemonApi.stopHandsFreeLiveAccent();
+        await onRefreshHandsFreeSnapshot();
+      }
       await onSetOutputMode("muted");
+      setDestination("practice");
     } catch (e) {
       setErrorMsg(`Mute failed: ${e}`);
     } finally {
@@ -427,6 +491,28 @@ export const LivePhraseView: React.FC<Props> = ({
   const converting = pttPhase === "finishing";
   const captureSecs = telemetry.phrase_capturing ? telemetry.phrase_capture_seconds : 0;
   const remainingSecs = Math.max(0, MAX_PHRASE_SECS - captureSecs);
+
+  const routeStatusLabel = switchingMode
+    ? "SWITCHING…"
+    : !handsFreeSnapshotKnown
+      ? "CHECKING…"
+      : converting
+        ? "CONVERTING"
+        : telemetry.converted_playback_active
+          ? "PLAYING TO CABLE"
+          : handsFreeRunning
+            ? handsFreeSnapshot.route_to_virtual
+              ? "HANDS-FREE → CABLE"
+              : "HANDS-FREE → SPEAKERS"
+            : telemetry.output_mode === "enhanced"
+              ? "ENHANCED MIC"
+              : destination === "live_call" && telemetry.output_mode === "converted"
+                ? "LIVE CALL READY"
+                : destination === "practice" && telemetry.output_mode === "muted"
+                  ? "PRACTICE (CABLE MUTED)"
+                  : telemetry.output_mode === "converted"
+                    ? "CABLE RESERVED (PRACTICE)"
+                    : "CABLE MUTED";
 
   return (
     <div className="space-y-5">
@@ -587,7 +673,9 @@ export const LivePhraseView: React.FC<Props> = ({
               onClick={handleToggleHandsFree}
               disabled={
                 converting ||
+                switchingMode ||
                 handsFreeTransitioning ||
+                (!handsFreeSnapshotKnown && !handsFreeUnconfirmed) ||
                 (!handsFreeUnconfirmed && isTauriRuntime() && !modelStatus?.all_phase3_ready) ||
                 (!handsFreeRunning && !handsFreeUnconfirmed && !engineRunning)
               }
@@ -611,42 +699,121 @@ export const LivePhraseView: React.FC<Props> = ({
                 />
               )}
               {handsFreeState === "stopping"
-                ? "Stopping Hands-Free Live Streaming..."
+                ? "Stopping Hands-Free Mode..."
                 : handsFreeState === "starting"
-                ? "Starting Hands-Free Live Streaming..."
+                ? "Starting Hands-Free Mode..."
                 : handsFreeUnconfirmed
                 ? "Retry Stop (Confirm Cable Silent)"
                 : handsFreeRunning
-                ? "Stop Hands-Free Live Streaming (VAD + Mimi)"
-                : !routeToVirtual && previewOnSpeakers
-                ? "Start Hands-Free Local Preview (Cable Stays Muted)"
-                : "Start Hands-Free Live Streaming (Beta • VAD Clauses)"}
+                ? handsFreeSnapshot.route_to_virtual
+                  ? "Stop Hands-Free Live Call Mode"
+                  : "Stop Hands-Free Practice Mode"
+                : destination === "practice"
+                ? "Start Hands-Free Practice (Auto-Converts on Pause • Cable Muted)"
+                : "Start Hands-Free Live Call (Auto-Converts on Pause • Virtual Mic)"}
             </button>
           </div>
 
-          {/* Exclusive Daemon Output Ownership Panel */}
+          {/* Unified Destination Selector: Practice (Speakers) vs Live Call (Virtual Mic) */}
           <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3 text-xs">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="font-semibold text-slate-200">Virtual Cable Owner</span>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-200">Output Destination</span>
               <span
                 className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-                  telemetry.output_mode === "converted"
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : telemetry.output_mode === "enhanced"
-                    ? "bg-amber-500/15 text-amber-300"
-                    : "bg-slate-800 text-slate-400"
+                  switchingMode
+                    ? "bg-amber-500/15 text-amber-200"
+                    : telemetry.converted_playback_active ||
+                        (destination === "live_call" && telemetry.output_mode === "converted")
+                      ? "bg-emerald-500/15 text-emerald-300"
+                      : telemetry.output_mode === "enhanced"
+                        ? "bg-amber-500/15 text-amber-300"
+                        : "bg-slate-800 text-slate-300"
                 }`}
               >
-                {telemetry.output_mode}
+                {routeStatusLabel}
               </span>
             </div>
 
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => void handleSelectDestination("practice")}
+                disabled={switchingMode || handsFreeTransitioning}
+                className={`flex cursor-pointer flex-col items-start rounded-xl border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  destination === "practice"
+                    ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-100"
+                    : "border-slate-800 bg-[#111622] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                }`}
+              >
+                <span className="flex items-center gap-1.5 font-semibold">
+                  <Volume2 className="h-3.5 w-3.5 text-cyan-400" />
+                  Practice (Speakers)
+                </span>
+                <span className="mt-0.5 text-[10px] opacity-80">Cable stays muted</span>
+              </button>
+
+              <button
+                onClick={() => void handleSelectDestination("live_call")}
+                disabled={switchingMode || handsFreeTransitioning}
+                className={`flex cursor-pointer flex-col items-start rounded-xl border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  destination === "live_call"
+                    ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-100"
+                    : "border-slate-800 bg-[#111622] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                }`}
+              >
+                <span className="flex items-center gap-1.5 font-semibold">
+                  <Radio className="h-3.5 w-3.5 text-emerald-400" />
+                  Live Call (Virtual Mic)
+                </span>
+                <span className="mt-0.5 text-[10px] opacity-80">Routes to VB-Cable</span>
+              </button>
+            </div>
+
+            {handsFreeActive && (
+              <div className="mt-2 rounded-lg border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-[11px] text-slate-300">
+                Active Hands-Free worker:{" "}
+                <strong className="text-slate-100">
+                  {handsFreeSnapshot.route_to_virtual ? "Live Call (Virtual Mic)" : "Practice (Speakers)"}
+                </strong>
+                {handsFreeSnapshot.voice_id ? ` • ${handsFreeSnapshot.voice_id}` : ""}
+                {handsFreeSnapshot.route_to_virtual && handsFreeSnapshot.preview_on_speakers
+                  ? " • Headphones monitor ON"
+                  : ""}
+              </div>
+            )}
+
+            <div className="mt-2 text-[10px] text-slate-400">
+              Virtual endpoint: <span className="font-mono text-slate-300">{activeCableName}</span>
+              {" • "}Muting the cable silences VB-Cable only (it cannot mute Realtek if Discord is still set to Windows Default Mic).
+            </div>
+
+            {destination === "live_call" && (
+              <label className="mt-2.5 flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 text-[11px]">
+                <span className="flex items-center gap-2 text-slate-200">
+                  <Volume2 className="h-3.5 w-3.5 text-cyan-400" />
+                  Monitor Converted Voice on Headphones
+                </span>
+                <input
+                  type="checkbox"
+                  checked={monitorOnHeadphones}
+                  disabled={handsFreeActive}
+                  onChange={(e) => setMonitorOnHeadphones(e.target.checked)}
+                  className="h-4 w-4 accent-cyan-500 disabled:opacity-50"
+                />
+              </label>
+            )}
+
+            {destination === "live_call" && monitorOnHeadphones && (
+              <p className="mt-1.5 text-[10px] text-amber-300/90">
+                Use headphones while monitoring so speaker audio does not echo back into your mic.
+              </p>
+            )}
+
             {virtualModeConflict && (
-              <div className="mb-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+              <div className="mt-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
                 <p className="leading-relaxed">
                   {telemetry.output_mode === "enhanced"
                     ? "Broadcast Enhanced Mic currently owns the Virtual Cable. Switch to Converted Accent so the caller never hears both voices."
-                    : "Virtual Cable is Muted. Switch to Converted Accent to transmit converted phrases."}
+                    : "Virtual Cable is not yet confirmed in Converted Accent mode."}
                 </p>
                 <button
                   onClick={handleSwitchVirtualToConverted}
@@ -654,16 +821,18 @@ export const LivePhraseView: React.FC<Props> = ({
                   className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <ArrowRightLeft className="h-3.5 w-3.5" />
-                  {!engineRunning
-                    ? "Start Live Mic Engine First"
-                    : !hasExplicitVirtualCable
-                    ? "Select Virtual Cable in Broadcast Mic Tab"
-                    : "1-Click Switch Cable to Converted Accent"}
+                  {switchingMode
+                    ? "Switching Virtual Cable..."
+                    : !engineRunning
+                      ? "Start Live Mic Engine First"
+                      : !hasExplicitVirtualCable
+                        ? "Install & Select VB-Cable in Broadcast Mic"
+                        : "Confirm Switch Cable to Converted Accent"}
                 </button>
               </div>
             )}
 
-            <div className="flex gap-2">
+            <div className="mt-2.5 flex gap-2">
               <button
                 onClick={handleMuteVirtual}
                 disabled={switchingMode || !engineRunning || telemetry.output_mode === "muted"}
@@ -680,37 +849,6 @@ export const LivePhraseView: React.FC<Props> = ({
                 Cancel Playing
               </button>
             </div>
-          </div>
-
-          {/* Routing Switches */}
-          <div className="space-y-2">
-            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-800 bg-[#0b0f19] px-3.5 py-2.5 text-xs">
-              <span className="flex items-center gap-2 text-slate-200">
-                <Volume2 className="h-3.5 w-3.5 text-cyan-400" />
-                Hear Output on Headphones / Speakers
-              </span>
-              <input
-                type="checkbox"
-                checked={previewOnSpeakers}
-                disabled={handsFreeActive}
-                onChange={(e) => setPreviewOnSpeakers(e.target.checked)}
-                className="h-4 w-4 accent-cyan-500 disabled:opacity-50"
-              />
-            </label>
-
-            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-800 bg-[#0b0f19] px-3.5 py-2.5 text-xs">
-              <span className="flex items-center gap-2 text-slate-200">
-                <Radio className="h-3.5 w-3.5 text-emerald-400" />
-                Inject into Virtual Mic (Exclusive Converted Mode)
-              </span>
-              <input
-                type="checkbox"
-                checked={routeToVirtual}
-                disabled={handsFreeActive}
-                onChange={(e) => setRouteToVirtual(e.target.checked)}
-                className="h-4 w-4 accent-emerald-500 disabled:opacity-50"
-              />
-            </label>
           </div>
 
           {/* Real Measured Post-Release Conversion Telemetry */}
@@ -825,10 +963,15 @@ export const LivePhraseView: React.FC<Props> = ({
           {/* Hands-Free Streaming Clause Log (Gate 2) */}
           {handsFreeClauses.length > 0 && (
             <div className="rounded-2xl border border-emerald-500/25 bg-[#111622] p-4">
-              <div className="mb-2.5 flex items-center justify-between">
-                <span className="text-sm font-semibold text-emerald-200">
-                  Hands-Free Live Stream Clauses (Mimi Batch=4)
-                </span>
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-sm font-semibold text-emerald-200">
+                    Hands-Free Clauses
+                  </span>
+                  <span className="ml-2 text-[10px] text-slate-400">
+                    Streams chunks to Virtual Mic • Local preview plays full clause
+                  </span>
+                </div>
                 {handsFreeClauses[0].backlog_warning && (
                   <span className="rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-amber-300">
                     Backlog +{handsFreeClauses[0].cumulative_backlog_sec.toFixed(1)}s — consider PTT
@@ -843,10 +986,19 @@ export const LivePhraseView: React.FC<Props> = ({
                   >
                     <div className="font-medium text-slate-100">{c.transcript}</div>
                     <div className="mt-0.5 font-mono text-[10px] text-slate-400">
-                      #{c.clause_id} ({c.split_reason}) • ASR {c.asr_ms}ms •{" "}
-                      <strong className="text-emerald-300">
-                        First audio {c.tts_first_chunk_ms}ms
-                      </strong>{" "}
+                      #{c.clause_id} ({c.split_reason}) • ASR {c.asr_ms}ms
+                      {c.tts_first_chunk_ms != null && (
+                        <> • TTS 1st chunk {c.tts_first_chunk_ms}ms</>
+                      )}
+                      {c.first_audio_from_start_ms != null && (
+                        <>
+                          {" "}
+                          •{" "}
+                          <strong className="text-emerald-300">
+                            To 1st chunk {c.first_audio_from_start_ms}ms
+                          </strong>
+                        </>
+                      )}{" "}
                       • Total TTS {c.tts_total_ms}ms • {c.input_duration_sec.toFixed(1)}s →{" "}
                       {c.output_duration_sec.toFixed(1)}s
                     </div>

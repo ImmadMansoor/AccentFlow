@@ -1,7 +1,9 @@
 mod handsfree;
 
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,8 +21,9 @@ use accentflow_ai::{
 };
 use accentflow_protocol::{
     DaemonCommand, DaemonResponse, DeviceList, DiagnosticsReport, DspConfig, DubExportFormat,
-    HandsFreeLifecycleState, LivePhraseResult, LiveTelemetry, ModelPackStatus, OutputMode,
-    StudioDubResult, StudioTranscript, TranscriptSegment, VideoOverrunPolicy, DAEMON_PIPE_NAME,
+    HandsFreeLifecycleState, HandsFreeSessionSnapshot, LivePhraseResult, LiveTelemetry,
+    ModelPackStatus, OutputMode, StudioDubResult, StudioTranscript, TranscriptSegment,
+    VideoOverrunPolicy, DAEMON_PIPE_NAME,
 };
 use handsfree::{
     default_downsampler_factory, BoxFuture, ClauseConvertError, HandsFreeBackend,
@@ -485,6 +488,140 @@ struct LivePhraseState {
     handsfree: Arc<HandsFreeController>,
 }
 
+struct ScopedTempFile {
+    path: PathBuf,
+}
+
+impl ScopedTempFile {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScopedTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Owns a private per-process Hands-Free preview directory with an OS session lock so
+/// abandoned preview directories from crashed runs are cleaned up safely on startup without
+/// touching saved user exports, replay WAVs, or another live AccentFlow session.
+struct PreviewTempSession {
+    dir: PathBuf,
+    _lock: Option<File>,
+    counter: AtomicU64,
+}
+
+impl PreviewTempSession {
+    fn open_in(root: &Path) -> Self {
+        let _ = cleanup_abandoned_preview_sessions(root);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let dir = root.join(format!("session-{}-{ts}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(".session.lock"))
+            .ok()
+            .and_then(|f| f.try_lock().ok().map(|()| f));
+        Self {
+            dir,
+            _lock: lock,
+            counter: AtomicU64::new(1),
+        }
+    }
+
+    fn next_preview_path(&self) -> PathBuf {
+        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+        self.dir.join(format!("hf-preview-{seq}.wav"))
+    }
+}
+
+impl Drop for PreviewTempSession {
+    fn drop(&mut self) {
+        self._lock = None;
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn cleanup_abandoned_preview_sessions(root: &Path) -> std::io::Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(root)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("session-") {
+            continue;
+        }
+        let lock_path = path.join(".session.lock");
+        let is_abandoned = match File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => {
+                    drop(f);
+                    true
+                }
+                Err(_) => false,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if is_abandoned {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    Ok(())
+}
+
+fn global_preview_session() -> &'static PreviewTempSession {
+    static SESSION: OnceLock<PreviewTempSession> = OnceLock::new();
+    SESSION.get_or_init(|| {
+        let root = std::env::temp_dir().join("accentflow-hf-sessions");
+        PreviewTempSession::open_in(&root)
+    })
+}
+
+async fn play_local_preview_with_sender<F, Fut>(
+    preview_path: PathBuf,
+    pcm_24k: Vec<f32>,
+    send_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if let Some(parent) = preview_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let guard = ScopedTempFile::new(preview_path);
+    accentflow_ai::dubbing::write_wav_file(guard.path(), &pcm_24k, POCKET_TTS_SAMPLE_RATE)
+        .map_err(|e| e.to_string())?;
+    let wav_arg = guard.path().to_string_lossy().to_string();
+    // `guard` drops on every exit path (Ok, Err, or async cancellation), removing the temp WAV
+    // immediately after the daemon finishes decoding it during InjectAudioFile IPC.
+    send_fn(wav_arg).await
+}
+
 struct DaemonHandsFreeBackend;
 
 impl HandsFreeBackend for DaemonHandsFreeBackend {
@@ -571,25 +708,22 @@ impl HandsFreeBackend for DaemonHandsFreeBackend {
 
     fn play_local_preview(&self, pcm_24k: Vec<f32>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let prev_wav = std::env::temp_dir().join(format!("accentflow-hf-prev-{ts}.wav"));
-            accentflow_ai::dubbing::write_wav_file(&prev_wav, &pcm_24k, POCKET_TTS_SAMPLE_RATE)
-                .map_err(|e| e.to_string())?;
-            match send_raw_once(&DaemonCommand::InjectAudioFile {
-                wav_path: prev_wav.to_string_lossy().to_string(),
-                route_to_virtual: false,
-                preview_on_speakers: true,
-                expected_generation: None,
+            let prev_wav = global_preview_session().next_preview_path();
+            play_local_preview_with_sender(prev_wav, pcm_24k, |wav_path| async move {
+                match send_raw_once(&DaemonCommand::InjectAudioFile {
+                    wav_path,
+                    route_to_virtual: false,
+                    preview_on_speakers: true,
+                    expected_generation: None,
+                })
+                .await?
+                {
+                    DaemonResponse::Ok { .. } => Ok(()),
+                    DaemonResponse::Error { message } => Err(message),
+                    _ => Err("Unexpected response to local preview InjectAudioFile".into()),
+                }
             })
-            .await?
-            {
-                DaemonResponse::Ok { .. } => Ok(()),
-                DaemonResponse::Error { message } => Err(message),
-                _ => Err("Unexpected response to local preview InjectAudioFile".into()),
-            }
+            .await
         })
     }
 }
@@ -603,6 +737,9 @@ impl HandsFreeEventSink for TauriHandsFreeSink {
         match event {
             HandsFreeEvent::State(st) => {
                 let _ = self.app.emit("handsfree-live-state", st);
+            }
+            HandsFreeEvent::Snapshot(snap) => {
+                let _ = self.app.emit("handsfree-live-snapshot", snap);
             }
             HandsFreeEvent::Warning(msg) => {
                 let _ = self.app.emit("handsfree-live-warning", msg);
@@ -920,6 +1057,11 @@ fn get_handsfree_live_state(state: State<'_, LivePhraseState>) -> HandsFreeLifec
 }
 
 #[tauri::command]
+fn get_handsfree_session_snapshot(state: State<'_, LivePhraseState>) -> HandsFreeSessionSnapshot {
+    state.handsfree.session_snapshot()
+}
+
+#[tauri::command]
 async fn stop_handsfree_live_accent(
     app: AppHandle,
     state: State<'_, LivePhraseState>,
@@ -979,6 +1121,9 @@ async fn start_handsfree_live_accent(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Initialize private per-session preview folder & clean up abandoned dead-session folders on launch.
+    let _ = global_preview_session();
+
     tauri::Builder::default()
         .manage(LivePhraseState {
             engine: Arc::new(Mutex::new(None)),
@@ -1022,6 +1167,7 @@ pub fn run() {
             stop_handsfree_live_accent,
             is_handsfree_live_running,
             get_handsfree_live_state,
+            get_handsfree_session_snapshot,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AccentFlow Studio UI");
@@ -1050,5 +1196,71 @@ mod ipc_tests {
             classify_pipe_open_error(&denied),
             PipeIpcError::PostSend(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn hf_preview_cleans_temp_file_on_success_and_ipc_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "accentflow-hf-preview-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Successful IPC handoff -> WAV exists during send, deleted immediately after
+        let ok_wav = dir.join("preview-ok.wav");
+        let saw_exists = Arc::new(Mutex::new(false));
+        let saw_clone = Arc::clone(&saw_exists);
+        play_local_preview_with_sender(ok_wav.clone(), vec![0.1_f32; 480], move |p| async move {
+            *saw_clone.lock().unwrap() = Path::new(&p).exists();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(*saw_exists.lock().unwrap(), "temp WAV must exist during IPC decode");
+        assert!(!ok_wav.exists(), "temp WAV must be removed after successful preview");
+
+        // 2. Failed IPC handoff -> WAV still deleted immediately after error
+        let err_wav = dir.join("preview-err.wav");
+        let res =
+            play_local_preview_with_sender(err_wav.clone(), vec![0.1_f32; 480], |_p| async move {
+                Err("daemon unavailable".into())
+            })
+            .await;
+        assert!(res.is_err());
+        assert!(!err_wav.exists(), "temp WAV must be removed even on IPC failure");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hf_session_cleanup_removes_abandoned_sessions_and_preserves_active_session() {
+        let root = std::env::temp_dir().join(format!(
+            "accentflow-hf-sessions-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Create an abandoned session folder (unlocked .session.lock + leftover WAV)
+        let abandoned = root.join("session-999999-12345");
+        fs::create_dir_all(&abandoned).unwrap();
+        fs::write(abandoned.join(".session.lock"), b"").unwrap();
+        fs::write(abandoned.join("hf-preview-1.wav"), b"stale").unwrap();
+
+        // Open an active locked session -> cleans abandoned while preserving active!
+        let active = PreviewTempSession::open_in(&root);
+        assert!(!abandoned.exists(), "abandoned session directory must be removed");
+        assert!(active.dir.exists(), "active session directory must be preserved");
+
+        // Running cleanup again while active holds lock must keep active untouched
+        cleanup_abandoned_preview_sessions(&root).unwrap();
+        assert!(active.dir.exists(), "locked active session must not be removed");
+
+        let active_dir = active.dir.clone();
+        drop(active);
+        assert!(!active_dir.exists(), "dropping session removes its own directory");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

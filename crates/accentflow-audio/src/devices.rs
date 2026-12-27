@@ -3,7 +3,7 @@ use accentflow_protocol::{
 };
 use wasapi::{DeviceCollection, Direction, get_default_device};
 
-fn is_virtual_cable_name(name: &str) -> bool {
+pub fn is_virtual_cable_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.contains("cable input")
         || lower.contains("vb-audio")

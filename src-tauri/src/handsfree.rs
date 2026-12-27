@@ -10,7 +10,7 @@ use accentflow_ai::pocket_tts::POCKET_TTS_SAMPLE_RATE;
 use accentflow_ai::resample::StreamingSincResampler;
 use accentflow_ai::StreamingPhraseMetrics;
 use accentflow_protocol::{
-    HandsFreeClauseEvent, HandsFreeLifecycleState, CANONICAL_SAMPLE_RATE,
+    HandsFreeClauseEvent, HandsFreeLifecycleState, HandsFreeSessionSnapshot, CANONICAL_SAMPLE_RATE,
 };
 use tokio::sync::mpsc;
 
@@ -30,6 +30,7 @@ pub struct PollAudioResult {
 #[derive(Debug, Clone)]
 pub enum HandsFreeEvent {
     State(HandsFreeLifecycleState),
+    Snapshot(HandsFreeSessionSnapshot),
     Warning(String),
     Error(String),
     Clause(HandsFreeClauseEvent),
@@ -157,6 +158,20 @@ struct SessionInner {
     next_session_id: u64,
     active_stop_flag: Option<Arc<AtomicBool>>,
     active_join: Option<tokio::task::JoinHandle<()>>,
+    active_voice_id: Option<String>,
+    active_route_to_virtual: bool,
+    active_preview_on_speakers: bool,
+}
+
+impl SessionInner {
+    fn snapshot(&self) -> HandsFreeSessionSnapshot {
+        HandsFreeSessionSnapshot {
+            state: self.state,
+            voice_id: self.active_voice_id.clone(),
+            route_to_virtual: self.active_route_to_virtual,
+            preview_on_speakers: self.active_preview_on_speakers,
+        }
+    }
 }
 
 /// Serialized, session-ID-owned lifecycle controller for Gate 2 Hands-Free Live Mode.
@@ -184,12 +199,19 @@ impl HandsFreeController {
                 next_session_id: 1,
                 active_stop_flag: None,
                 active_join: None,
+                active_voice_id: None,
+                active_route_to_virtual: false,
+                active_preview_on_speakers: false,
             })),
         }
     }
 
     pub fn current_state(&self) -> HandsFreeLifecycleState {
         self.inner.lock().unwrap().state
+    }
+
+    pub fn session_snapshot(&self) -> HandsFreeSessionSnapshot {
+        self.inner.lock().unwrap().snapshot()
     }
 
     pub fn is_running_or_starting(&self) -> bool {
@@ -249,15 +271,19 @@ impl HandsFreeController {
             }
         }
 
-        let session_id = {
+        let (session_id, starting_snapshot) = {
             let mut guard = self.inner.lock().unwrap();
             let id = guard.next_session_id;
             guard.next_session_id += 1;
             guard.active_session_id = id;
             guard.state = HandsFreeLifecycleState::Starting;
-            id
+            guard.active_voice_id = Some(config.voice_id.clone());
+            guard.active_route_to_virtual = config.route_to_virtual;
+            guard.active_preview_on_speakers = config.preview_on_speakers;
+            (id, guard.snapshot())
         };
         sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Starting));
+        sink.emit(HandsFreeEvent::Snapshot(starting_snapshot));
 
         let initial_downsampler = match (downsampler_factory)() {
             Ok(ds) => ds,
@@ -303,13 +329,15 @@ impl HandsFreeController {
             .await;
         });
 
-        {
+        let running_snapshot = {
             let mut guard = self.inner.lock().unwrap();
             guard.active_stop_flag = Some(stop_flag);
             guard.active_join = Some(handle);
             guard.state = HandsFreeLifecycleState::Running;
-        }
+            guard.snapshot()
+        };
         sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Running));
+        sink.emit(HandsFreeEvent::Snapshot(running_snapshot));
 
         Ok(HandsFreeLifecycleState::Running)
     }
@@ -325,7 +353,7 @@ impl HandsFreeController {
     {
         let _op = self.op_lock.lock().await;
 
-        let (session_id, join_opt, was_idle, check_status_first) = {
+        let (session_id, join_opt, was_idle, check_status_first, transition_snapshot) = {
             let mut guard = self.inner.lock().unwrap();
             let check_status_first = matches!(
                 guard.state,
@@ -343,15 +371,17 @@ impl HandsFreeController {
             if !was_idle {
                 guard.state = HandsFreeLifecycleState::Stopping;
             }
-            (sid, join, was_idle, check_status_first)
+            (sid, join, was_idle, check_status_first, guard.snapshot())
         };
 
         if was_idle {
             sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
+            sink.emit(HandsFreeEvent::Snapshot(transition_snapshot));
             return Ok(HandsFreeLifecycleState::Idle);
         }
 
         sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Stopping));
+        sink.emit(HandsFreeEvent::Snapshot(transition_snapshot));
 
         // Reconcile daemon tap deactivation & renderer flush acknowledgement immediately
         // before waiting for any blocked synthesis to finish.
@@ -364,25 +394,32 @@ impl HandsFreeController {
 
         match reconcile_res {
             Ok(()) => {
-                {
+                let final_snap = {
                     let mut guard = self.inner.lock().unwrap();
                     if guard.active_session_id == session_id {
                         guard.state = HandsFreeLifecycleState::Idle;
+                        guard.active_voice_id = None;
+                        guard.active_route_to_virtual = false;
+                        guard.active_preview_on_speakers = false;
                     }
-                }
+                    guard.snapshot()
+                };
                 sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
+                sink.emit(HandsFreeEvent::Snapshot(final_snap));
                 Ok(HandsFreeLifecycleState::Idle)
             }
             Err(err_msg) => {
-                {
+                let unconfirmed_snap = {
                     let mut guard = self.inner.lock().unwrap();
                     if guard.active_session_id == session_id {
                         guard.state = HandsFreeLifecycleState::StopUnconfirmed;
                     }
-                }
+                    guard.snapshot()
+                };
                 sink.emit(HandsFreeEvent::State(
                     HandsFreeLifecycleState::StopUnconfirmed,
                 ));
+                sink.emit(HandsFreeEvent::Snapshot(unconfirmed_snap));
                 sink.emit(HandsFreeEvent::Error(err_msg.clone()));
                 Err(err_msg)
             }
@@ -390,14 +427,20 @@ impl HandsFreeController {
     }
 
     fn rollback_failed_start<S: HandsFreeEventSink>(&self, session_id: u64, sink: &S) {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.active_session_id == session_id {
-            guard.state = HandsFreeLifecycleState::Idle;
-            guard.active_stop_flag = None;
-            guard.active_join = None;
-        }
-        drop(guard);
+        let snap = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.active_session_id == session_id {
+                guard.state = HandsFreeLifecycleState::Idle;
+                guard.active_stop_flag = None;
+                guard.active_join = None;
+                guard.active_voice_id = None;
+                guard.active_route_to_virtual = false;
+                guard.active_preview_on_speakers = false;
+            }
+            guard.snapshot()
+        };
         sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
+        sink.emit(HandsFreeEvent::Snapshot(snap));
     }
 }
 
@@ -654,10 +697,13 @@ async fn run_session_worker<B, S, C, V>(
                             output_duration_sec: m.audio_duration_sec,
                             asr_ms: m.asr_ms,
                             tts_first_chunk_ms: m.tts_first_chunk_ms,
+                            first_audio_from_start_ms: m.first_audio_from_start_ms,
                             tts_total_ms: m.tts_total_ms,
                             cumulative_backlog_sec: queued_backlog_sec,
                             backlog_warning: queued_backlog_sec > 3.5,
                             playback_error,
+                            route_to_virtual: inf_route_v,
+                            preview_on_speakers: inf_preview_s,
                         }));
                     }
                 }
@@ -829,20 +875,21 @@ async fn run_session_worker<B, S, C, V>(
     // BEFORE awaiting `inference_task` so an in-flight blocked conversion cannot transmit late
     // audio while capture is already failing.
     let mut self_exit_reconcile: Option<Result<(), String>> = None;
-    let entered_stopping = {
+    let stopping_snap = {
         let mut guard = inner.lock().unwrap();
         if !external_stop.load(Ordering::Acquire)
             && guard.active_session_id == session_id
             && guard.state == HandsFreeLifecycleState::Running
         {
             guard.state = HandsFreeLifecycleState::Stopping;
-            true
+            Some(guard.snapshot())
         } else {
-            false
+            None
         }
     };
-    if entered_stopping {
+    if let Some(snap) = stopping_snap {
         sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Stopping));
+        sink.emit(HandsFreeEvent::Snapshot(snap));
         self_exit_reconcile = Some(reconcile_stop_tap(&*backend, false).await);
     }
 
@@ -857,15 +904,22 @@ async fn run_session_worker<B, S, C, V>(
             match reconcile_res {
                 Ok(()) => {
                     guard.state = HandsFreeLifecycleState::Idle;
+                    guard.active_voice_id = None;
+                    guard.active_route_to_virtual = false;
+                    guard.active_preview_on_speakers = false;
+                    let snap = guard.snapshot();
                     drop(guard);
                     sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
+                    sink.emit(HandsFreeEvent::Snapshot(snap));
                 }
                 Err(err_msg) => {
                     guard.state = HandsFreeLifecycleState::StopUnconfirmed;
+                    let snap = guard.snapshot();
                     drop(guard);
                     sink.emit(HandsFreeEvent::State(
                         HandsFreeLifecycleState::StopUnconfirmed,
                     ));
+                    sink.emit(HandsFreeEvent::Snapshot(snap));
                     sink.emit(HandsFreeEvent::Error(err_msg));
                 }
             }
@@ -1192,10 +1246,10 @@ mod tests {
                 normalized_text: format!("clause-{}", idx + 1),
                 voice_id: voice_id.to_string(),
                 asr_ms: 10,
-                tts_first_chunk_ms: 15,
+                tts_first_chunk_ms: Some(15),
                 tts_total_ms: 25,
                 total_ms: 35,
-                first_audio_from_start_ms: 25,
+                first_audio_from_start_ms: Some(25),
                 audio_samples_24k: chunk.len(),
                 audio_duration_sec: chunk.len() as f32 / POCKET_TTS_SAMPLE_RATE as f32,
             })
@@ -2154,10 +2208,10 @@ mod tests {
                     normalized_text: "second clause ok".into(),
                     voice_id: voice_id.to_string(),
                     asr_ms: 10,
-                    tts_first_chunk_ms: 12,
+                    tts_first_chunk_ms: Some(12),
                     tts_total_ms: 20,
                     total_ms: 30,
-                    first_audio_from_start_ms: 22,
+                    first_audio_from_start_ms: Some(22),
                     audio_samples_24k: chunk.len(),
                     audio_duration_sec: chunk.len() as f32 / POCKET_TTS_SAMPLE_RATE as f32,
                 })

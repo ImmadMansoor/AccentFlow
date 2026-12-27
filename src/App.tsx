@@ -7,6 +7,7 @@ import {
   Minimize2,
   PowerOff,
   Radio,
+  Square,
   Waves,
 } from "lucide-react";
 import { daemonApi, isTauriRuntime } from "./api";
@@ -18,6 +19,7 @@ import {
   type DeviceList,
   type DiagnosticsReport,
   type DspConfig,
+  type HandsFreeSessionSnapshot,
   type LiveTelemetry,
 } from "./types";
 
@@ -62,6 +64,13 @@ const EMPTY_TELEMETRY: LiveTelemetry = {
   daemon_pid: 0,
 };
 
+const EMPTY_HANDSFREE_SNAPSHOT: HandsFreeSessionSnapshot = {
+  state: "idle",
+  voice_id: null,
+  route_to_virtual: false,
+  preview_on_speakers: false,
+};
+
 export const App: React.FC = () => {
   const downloads = useModelDownloads();
   const [tab, setTab] = useState<ActiveTab>("live_mic");
@@ -74,6 +83,11 @@ export const App: React.FC = () => {
   const [selectedInputId, setSelectedInputId] = useState<string>("");
   const [selectedOutputId, setSelectedOutputId] = useState<string>("");
   const [virtualRouting, setVirtualRouting] = useState<boolean>(false);
+  const [handsFreeSnapshot, setHandsFreeSnapshot] = useState<HandsFreeSessionSnapshot>(
+    EMPTY_HANDSFREE_SNAPSHOT
+  );
+  const [handsFreeSnapshotKnown, setHandsFreeSnapshotKnown] = useState<boolean>(!isTauriRuntime());
+  const [sidebarStoppingHf, setSidebarStoppingHf] = useState<boolean>(false);
 
   const refreshDevicesAndDiagnostics = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -106,6 +120,82 @@ export const App: React.FC = () => {
   useEffect(() => {
     refreshDevicesAndDiagnostics();
   }, [refreshDevicesAndDiagnostics]);
+
+  // Own authoritative Hands-Free session snapshot at App level so active state & Stop control
+  // stay visible and accurate across all tabs and reloads.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlistenSnap: (() => void) | undefined;
+    let unlistenState: (() => void) | undefined;
+
+    daemonApi
+      .getHandsFreeSessionSnapshot()
+      .then((snap) => {
+        if (active) {
+          setHandsFreeSnapshot(snap);
+          setHandsFreeSnapshotKnown(true);
+        }
+      })
+      .catch(() => {
+        if (active) setHandsFreeSnapshotKnown(false);
+      });
+
+    daemonApi
+      .onHandsFreeSnapshot((snap) => {
+        if (active) {
+          setHandsFreeSnapshot(snap);
+          setHandsFreeSnapshotKnown(true);
+        }
+      })
+      .then((fn) => {
+        unlistenSnap = fn;
+      });
+
+    daemonApi
+      .onHandsFreeState((st) => {
+        if (active) {
+          setHandsFreeSnapshot((prev) => ({
+            ...prev,
+            state: st,
+            ...(st === "idle"
+              ? { voice_id: null, route_to_virtual: false, preview_on_speakers: false }
+              : {}),
+          }));
+          setHandsFreeSnapshotKnown(true);
+        }
+      })
+      .then((fn) => {
+        unlistenState = fn;
+      });
+
+    return () => {
+      active = false;
+      unlistenSnap?.();
+      unlistenState?.();
+    };
+  }, []);
+
+  const handleStopHandsFreeGlobal = useCallback(async () => {
+    if (!isTauriRuntime() || sidebarStoppingHf) return;
+    setSidebarStoppingHf(true);
+    try {
+      await daemonApi.stopHandsFreeLiveAccent();
+      const snap = await daemonApi.getHandsFreeSessionSnapshot();
+      setHandsFreeSnapshot(snap);
+      setHandsFreeSnapshotKnown(true);
+    } catch {
+      try {
+        const snap = await daemonApi.getHandsFreeSessionSnapshot();
+        setHandsFreeSnapshot(snap);
+        setHandsFreeSnapshotKnown(true);
+      } catch {
+        setHandsFreeSnapshot((prev) => ({ ...prev, state: "stop_unconfirmed" }));
+      }
+    } finally {
+      setSidebarStoppingHf(false);
+    }
+  }, [sidebarStoppingHf]);
 
   // Poll live telemetry at 20 Hz while UI window is open
   useEffect(() => {
@@ -282,6 +372,58 @@ export const App: React.FC = () => {
             </div>
           </button>
           <DownloadStatus job={downloads} />
+
+          {/* Persistent Cross-Tab Hands-Free Active Control */}
+          {handsFreeSnapshot.state !== "idle" && (
+            <div
+              className={`mt-2 rounded-xl border p-3 text-xs ${
+                handsFreeSnapshot.state === "stop_unconfirmed"
+                  ? "border-rose-500/50 bg-rose-500/15 text-rose-100"
+                  : handsFreeSnapshot.route_to_virtual
+                    ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-100"
+                    : "border-cyan-500/40 bg-cyan-500/10 text-cyan-100"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <span className="truncate">
+                  {handsFreeSnapshot.state === "stop_unconfirmed"
+                    ? "Cable Unconfirmed"
+                    : handsFreeSnapshot.route_to_virtual
+                      ? "Hands-Free: Live Call"
+                      : "Hands-Free: Practice"}
+                </span>
+                <span className="rounded bg-slate-900/70 px-1.5 py-0.5 font-mono text-[10px] uppercase">
+                  {handsFreeSnapshot.state}
+                </span>
+              </div>
+              {handsFreeSnapshot.voice_id && (
+                <div className="mt-1 text-[10px] opacity-85">
+                  Voice: {handsFreeSnapshot.voice_id}
+                  {handsFreeSnapshot.route_to_virtual && handsFreeSnapshot.preview_on_speakers
+                    ? " • Cable + Monitor"
+                    : handsFreeSnapshot.route_to_virtual
+                      ? " • Virtual Mic"
+                      : " • Speakers Only"}
+                </div>
+              )}
+              <button
+                onClick={() => void handleStopHandsFreeGlobal()}
+                disabled={
+                  sidebarStoppingHf ||
+                  handsFreeSnapshot.state === "starting" ||
+                  handsFreeSnapshot.state === "stopping"
+                }
+                className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-rose-500/90 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                {handsFreeSnapshot.state === "stop_unconfirmed"
+                  ? "Retry Stop"
+                  : handsFreeSnapshot.state === "stopping" || sidebarStoppingHf
+                    ? "Stopping…"
+                    : "Stop Hands-Free"}
+              </button>
+            </div>
+          )}
         </nav>
 
         {/* Two-Process Split Daemon Status + Zero-VRAM Tray Action */}
@@ -350,7 +492,7 @@ export const App: React.FC = () => {
             </div>
           </header>
 
-          {tab === "live_mic" && (
+          <div className={tab === "live_mic" ? "" : "hidden"}>
             <LiveMicView
               devices={devices}
               diagnostics={diagnostics}
@@ -369,21 +511,34 @@ export const App: React.FC = () => {
               onReplayMicTest={handleReplayMicTest}
               onRefreshDevices={refreshDevicesAndDiagnostics}
             />
-          )}
+          </div>
 
-          {tab === "live_phrase" && (
+          <div className={tab === "live_phrase" ? "" : "hidden"}>
             <LivePhraseView
+              isActiveTab={tab === "live_phrase"}
               downloads={downloads}
+              devices={devices}
               telemetry={telemetry}
               selectedOutputId={selectedOutputId}
+              handsFreeSnapshot={handsFreeSnapshot}
+              handsFreeSnapshotKnown={handsFreeSnapshotKnown}
+              onRefreshHandsFreeSnapshot={async () => {
+                if (!isTauriRuntime()) return;
+                const snap = await daemonApi.getHandsFreeSessionSnapshot();
+                setHandsFreeSnapshot(snap);
+                setHandsFreeSnapshotKnown(true);
+              }}
               onSetOutputMode={handleSetOutputMode}
               onCancelPlayback={handleCancelConvertedPlayback}
             />
-          )}
+          </div>
 
-          {tab === "studio" && (
-            <StudioWorkbenchView downloads={downloads} lastRecordingPath={telemetry.last_recording_path} />
-          )}
+          <div className={tab === "studio" ? "" : "hidden"}>
+            <StudioWorkbenchView
+              downloads={downloads}
+              lastRecordingPath={telemetry.last_recording_path}
+            />
+          </div>
         </div>
       </main>
     </div>

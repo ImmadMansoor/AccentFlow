@@ -117,9 +117,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             batch_sz,
             |c| pcm_out.extend_from_slice(c),
         )?;
-        let onset_to_first_ms = (decoded.duration_sec * 1000.0) as u64 + m.first_audio_from_start_ms;
+        let onset_to_first_ms =
+            (decoded.duration_sec * 1000.0) as u64 + m.first_audio_from_start_ms.unwrap_or(0);
         println!(
-            "  PTT (mimi_batch={batch_sz:2}): ASR={}ms | TTS_first={}ms | TTS_total={}ms | release->first={}ms | onset->first={}ms | out_audio={:.2}s",
+            "  PTT (mimi_batch={batch_sz:2}): ASR={}ms | TTS_first={:?}ms | TTS_total={}ms | release->first={:?}ms | onset->first={}ms | out_audio={:.2}s",
             m.asr_ms,
             m.tts_first_chunk_ms,
             m.tts_total_ms,
@@ -176,12 +177,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             | accentflow_ai::live_vad::ClauseEndReason::Flush => c.end_sec,
         };
         let est_onset_to_first_pcm_ms =
-            ((trigger_sec - c.start_sec) * 1000.0) as u64 + m.first_audio_from_start_ms;
+            ((trigger_sec - c.start_sec) * 1000.0) as u64 + m.first_audio_from_start_ms.unwrap_or(0);
         if first_clause_onset_to_audio_ms.is_none() && !m.transcript.trim().is_empty() {
             first_clause_onset_to_audio_ms = Some(est_onset_to_first_pcm_ms);
         }
         println!(
-            "  Clause #{} ({:.2}s–{:.2}s, {:?}): ASR={}ms | TTS_first={}ms | TTS_total={}ms | est_onset->first_pcm={}ms | in={:.2}s -> out={:.2}s",
+            "  Clause #{} ({:.2}s–{:.2}s, {:?}): ASR={}ms | TTS_first={:?}ms | TTS_total={}ms | est_onset->first_pcm={}ms | in={:.2}s -> out={:.2}s",
             c.clause_id,
             c.start_sec,
             c.end_sec,

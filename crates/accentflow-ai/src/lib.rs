@@ -438,10 +438,10 @@ impl LivePhraseEngine {
                 normalized_text: String::new(),
                 voice_id: voice_id.to_string(),
                 asr_ms,
-                tts_first_chunk_ms: 0,
+                tts_first_chunk_ms: None,
                 tts_total_ms: 0,
                 total_ms: t_total.elapsed().as_millis() as u64,
-                first_audio_from_start_ms: 0,
+                first_audio_from_start_ms: None,
                 audio_samples_24k: 0,
                 audio_duration_sec: 0.0,
             });
@@ -458,7 +458,7 @@ impl LivePhraseEngine {
             glossary,
             mimi_batch_frames,
             |pcm_24k| {
-                if tts_first_chunk_ms.is_none() {
+                if !pcm_24k.is_empty() && tts_first_chunk_ms.is_none() {
                     tts_first_chunk_ms = Some(t_tts.elapsed().as_millis() as u64);
                     first_audio_from_start_ms = Some(t_total.elapsed().as_millis() as u64);
                 }
@@ -475,10 +475,18 @@ impl LivePhraseEngine {
             normalized_text,
             voice_id: voice_id.to_string(),
             asr_ms,
-            tts_first_chunk_ms: tts_first_chunk_ms.unwrap_or(tts_total_ms),
+            tts_first_chunk_ms: if total_samples_24k > 0 {
+                tts_first_chunk_ms
+            } else {
+                None
+            },
             tts_total_ms,
             total_ms: t_total.elapsed().as_millis() as u64,
-            first_audio_from_start_ms: first_audio_from_start_ms.unwrap_or(t_total.elapsed().as_millis() as u64),
+            first_audio_from_start_ms: if total_samples_24k > 0 {
+                first_audio_from_start_ms
+            } else {
+                None
+            },
             audio_samples_24k: total_samples_24k,
             audio_duration_sec,
         })
@@ -529,10 +537,10 @@ pub struct StreamingPhraseMetrics {
     pub normalized_text: String,
     pub voice_id: String,
     pub asr_ms: u64,
-    pub tts_first_chunk_ms: u64,
+    pub tts_first_chunk_ms: Option<u64>,
     pub tts_total_ms: u64,
     pub total_ms: u64,
-    pub first_audio_from_start_ms: u64,
+    pub first_audio_from_start_ms: Option<u64>,
     pub audio_samples_24k: usize,
     pub audio_duration_sec: f32,
 }

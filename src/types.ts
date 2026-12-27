@@ -387,6 +387,15 @@ export type HandsFreeLifecycleState =
   | "stopping"
   | "stop_unconfirmed";
 
+export type LiveDestination = "practice" | "live_call";
+
+export interface HandsFreeSessionSnapshot {
+  state: HandsFreeLifecycleState;
+  voice_id: string | null;
+  route_to_virtual: boolean;
+  preview_on_speakers: boolean;
+}
+
 export interface HandsFreeClauseEvent {
   clause_id: number;
   transcript: string;
@@ -396,9 +405,12 @@ export interface HandsFreeClauseEvent {
   input_duration_sec: number;
   output_duration_sec: number;
   asr_ms: number;
-  tts_first_chunk_ms: number;
+  tts_first_chunk_ms?: number | null;
+  first_audio_from_start_ms?: number | null;
   tts_total_ms: number;
   cumulative_backlog_sec: number;
   backlog_warning: boolean;
   playback_error: string | null;
+  route_to_virtual?: boolean;
+  preview_on_speakers?: boolean;
 }
