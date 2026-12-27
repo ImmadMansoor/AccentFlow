@@ -56,19 +56,35 @@ export function useModelDownloads() {
   return { modelStatus, downloading, dlProgress, download, error };
 }
 
+export function formatDownloadMb(bytes: number): string {
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+
 export function DownloadStatus({ job }: { job: ModelDownloads }) {
   const { error, downloading, dlProgress: p } = job;
   if (error) return <p role="alert" className="break-words text-xs text-rose-300">{error}</p>;
   if (!downloading) return null;
-  const mb = (bytes: number) => (bytes / 1e6).toFixed(1);
+  const stepBadge =
+    p && p.total_steps && p.total_steps > 1 && p.step_index
+      ? `File ${p.step_index}/${p.total_steps}`
+      : null;
+  const detailText =
+    p?.stage === "connecting"
+      ? "Connecting…"
+      : p?.stage === "extracting"
+        ? "Extracting…"
+        : p
+          ? `${formatDownloadMb(p.bytes_downloaded)}${p.total_bytes > 0 ? ` / ${formatDownloadMb(p.total_bytes)}` : ""} MB`
+          : "Preparing…";
   return (
     <div className="rounded-xl border border-cyan-900 bg-cyan-950/30 p-3 text-xs text-cyan-200">
-      <div className="font-medium">{p?.asset_label ?? "Preparing download…"}</div>
-      <div className="my-1 tabular-nums">
-        {p?.stage === "connecting" ? "Connecting…" : p && (
-          <>{mb(p.bytes_downloaded)}{p.total_bytes > 0 && ` / ${mb(p.total_bytes)}`} MB</>
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate font-medium">{p?.asset_label ?? "Preparing download…"}</span>
+        {stepBadge && (
+          <span className="shrink-0 font-mono text-[10px] text-cyan-300/90">{stepBadge}</span>
         )}
       </div>
+      <div className="my-1 tabular-nums">{detailText}</div>
       <progress aria-label="Current file" className="w-full accent-cyan-400"
         value={p?.total_bytes ? p.bytes_downloaded / p.total_bytes : undefined} />
       <div className="mt-1 text-slate-300">Switch tabs freely. Keep the app open.</div>

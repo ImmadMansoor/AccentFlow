@@ -140,6 +140,12 @@ pub enum ModelError {
     Busy,
     #[error("Parakeet encoder verification failed. Retry the download.")]
     InvalidEncoder,
+    #[error("Incomplete download for '{asset}' ({downloaded} of {expected} bytes received). Retry the download.")]
+    IncompleteDownload {
+        asset: String,
+        downloaded: u64,
+        expected: u64,
+    },
     #[error("HTTP download error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("Filesystem error: {0}")]
@@ -166,6 +172,12 @@ pub fn default_models_dir() -> PathBuf {
 
 pub fn ort_dll_path(models_dir: &Path) -> PathBuf {
     models_dir.join("runtime").join("onnxruntime.dll")
+}
+
+pub fn ort_providers_dll_path(models_dir: &Path) -> PathBuf {
+    models_dir
+        .join("runtime")
+        .join("onnxruntime_providers_shared.dll")
 }
 
 pub fn silero_vad_path(models_dir: &Path) -> PathBuf {
@@ -226,7 +238,11 @@ fn file_size_if_exists(path: &Path) -> (bool, u64) {
 
 pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
     let ort_path = ort_dll_path(models_dir);
-    let (rt_ok, rt_bytes) = file_size_if_exists(&ort_path);
+    let (ort_main_ok, ort_main_bytes) = file_size_if_exists(&ort_path);
+    let ort_prov_path = ort_providers_dll_path(models_dir);
+    let (ort_prov_ok, ort_prov_bytes) = file_size_if_exists(&ort_prov_path);
+    let rt_ok = ort_main_ok && ort_prov_ok;
+    let rt_bytes = ort_main_bytes + ort_prov_bytes;
 
     let vad_path = silero_vad_path(models_dir);
     let (vad_ok, vad_bytes) = file_size_if_exists(&vad_path);
@@ -350,6 +366,95 @@ pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
     }
 }
 
+fn finalize_staged_download(
+    tmp_path: &Path,
+    dest: &Path,
+    asset_label: &str,
+    downloaded: u64,
+    expected_bytes: u64,
+    hash_hex: &str,
+) -> Result<(), ModelError> {
+    if downloaded == 0 || (expected_bytes > 0 && downloaded != expected_bytes) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(ModelError::IncompleteDownload {
+            asset: asset_label.into(),
+            downloaded,
+            expected: expected_bytes,
+        });
+    }
+    if is_encoder(dest) && (downloaded != ENCODER_BYTES || hash_hex != ENCODER_SHA256) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(ModelError::InvalidEncoder);
+    }
+    fs::rename(tmp_path, dest)?;
+    Ok(())
+}
+
+fn extract_ort_dlls_atomic(zip_path: &Path, runtime_dir: &Path) -> Result<(), ModelError> {
+    let zip_file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(zip_file)?;
+    fs::create_dir_all(runtime_dir)?;
+
+    let mut extracted_main = false;
+    let mut extracted_providers = false;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().replace('\\', "/");
+        if name.ends_with("/lib/onnxruntime.dll")
+            || name.ends_with("/lib/onnxruntime_providers_shared.dll")
+        {
+            let file_name = Path::new(&name)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let dest = runtime_dir.join(&file_name);
+            let tmp_path = dest.with_extension("part");
+
+            let write_res = (|| -> Result<usize, ModelError> {
+                let mut out = File::create(&tmp_path)?;
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf)?;
+                out.write_all(&buf)?;
+                out.flush()?;
+                Ok(buf.len())
+            })();
+
+            match write_res {
+                Ok(0) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(ModelError::IncompleteDownload {
+                        asset: file_name,
+                        downloaded: 0,
+                        expected: 0,
+                    });
+                }
+                Ok(_) => {
+                    fs::rename(&tmp_path, &dest)?;
+                    if file_name == "onnxruntime.dll" {
+                        extracted_main = true;
+                    } else if file_name == "onnxruntime_providers_shared.dll" {
+                        extracted_providers = true;
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    if !extracted_main || !extracted_providers {
+        return Err(ModelError::Missing(
+            "ONNX Runtime ZIP missing required DLLs (onnxruntime.dll / onnxruntime_providers_shared.dll)".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 async fn download_file_atomic<F>(
     client: &reqwest::Client,
     url: &str,
@@ -374,6 +479,8 @@ where
         total_bytes: 0,
         overall_percent: step_idx as f32 / total_steps as f32 * 100.0,
         stage: "connecting".into(),
+        step_index: step_idx + 1,
+        total_steps,
     });
     let resp = client.get(url).send().await?.error_for_status()?;
     let total_bytes = resp.content_length().unwrap_or(0);
@@ -384,39 +491,46 @@ where
     let mut downloaded: u64 = 0;
     let mut last_emit = std::time::Instant::now();
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res?;
-        file.write_all(&chunk)?;
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
+    let transfer_res: Result<(), ModelError> = async {
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res?;
+            file.write_all(&chunk)?;
+            hasher.update(&chunk);
+            downloaded += chunk.len() as u64;
 
-        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
-            last_emit = std::time::Instant::now();
-            let step_frac = if total_bytes > 0 {
-                (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let overall = ((step_idx as f32 + step_frac) / total_steps as f32) * 100.0;
-            on_progress(DownloadProgressEvent {
-                asset_id: asset_id.into(),
-                asset_label: asset_label.into(),
-                bytes_downloaded: downloaded,
-                total_bytes,
-                overall_percent: overall,
-                stage: "downloading".into(),
-            });
+            if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                last_emit = std::time::Instant::now();
+                let step_frac = if total_bytes > 0 {
+                    (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let overall = ((step_idx as f32 + step_frac) / total_steps as f32) * 100.0;
+                on_progress(DownloadProgressEvent {
+                    asset_id: asset_id.into(),
+                    asset_label: asset_label.into(),
+                    bytes_downloaded: downloaded,
+                    total_bytes,
+                    overall_percent: overall,
+                    stage: "downloading".into(),
+                    step_index: step_idx + 1,
+                    total_steps,
+                });
+            }
         }
+        file.flush()?;
+        Ok(())
+    }
+    .await;
+
+    drop(file);
+    if let Err(err) = transfer_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    file.flush()?;
-    drop(file);
     let hash_hex = format!("{:x}", hasher.finalize());
-    if is_encoder(dest) && (downloaded != ENCODER_BYTES || hash_hex != ENCODER_SHA256) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ModelError::InvalidEncoder);
-    }
-    fs::rename(&tmp_path, dest)?;
+    finalize_staged_download(&tmp_path, dest, asset_label, downloaded, total_bytes, &hash_hex)?;
     on_progress(DownloadProgressEvent {
         asset_id: asset_id.into(),
         asset_label: asset_label.into(),
@@ -424,6 +538,8 @@ where
         total_bytes: total_bytes.max(downloaded),
         overall_percent: ((step_idx as f32 + 1.0) / total_steps as f32) * 100.0,
         stage: "verified".into(),
+        step_index: step_idx + 1,
+        total_steps,
     });
     Ok(hash_hex)
 }
@@ -446,9 +562,10 @@ where
     let total_steps = 7 + 6 + AUDITED_VOICE_ALLOWLIST.len();
     let mut step = 0usize;
 
-    // 1. ONNX Runtime v1.32.0 CPU DLL
+    // 1. ONNX Runtime v1.32.0 CPU DLLs
     let ort_dll = ort_dll_path(models_dir);
-    if !file_size_if_exists(&ort_dll).0 {
+    let ort_prov_dll = ort_providers_dll_path(models_dir);
+    if !file_size_if_exists(&ort_dll).0 || !file_size_if_exists(&ort_prov_dll).0 {
         let zip_path = models_dir.join("runtime").join("ort-win-x64.zip");
         download_file_atomic(
             &client,
@@ -469,31 +586,14 @@ where
             total_bytes: 0,
             overall_percent: ((step as f32 + 0.9) / total_steps as f32) * 100.0,
             stage: "extracting".into(),
+            step_index: step + 1,
+            total_steps,
         });
 
-        let zip_file = File::open(&zip_path)?;
-        let mut archive = zip::ZipArchive::new(zip_file)?;
         let runtime_dir = models_dir.join("runtime");
-        fs::create_dir_all(&runtime_dir)?;
-
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let name = entry.name().replace('\\', "/");
-            if name.ends_with("/lib/onnxruntime.dll")
-                || name.ends_with("/lib/onnxruntime_providers_shared.dll")
-            {
-                let file_name = Path::new(&name)
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string();
-                let mut out = File::create(runtime_dir.join(&file_name))?;
-                let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                out.write_all(&buf)?;
-            }
-        }
+        let extract_res = extract_ort_dlls_atomic(&zip_path, &runtime_dir);
         let _ = fs::remove_file(&zip_path);
+        extract_res?;
     }
     step += 1;
 
@@ -600,6 +700,8 @@ where
         total_bytes: 1,
         overall_percent: 100.0,
         stage: "done".into(),
+        step_index: total_steps,
+        total_steps,
     });
 
     Ok(inspect_model_pack(models_dir))
@@ -757,6 +859,124 @@ mod tests {
         fs::remove_file(encoder).unwrap();
         fs::remove_file(dir.join(".download.lock")).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn finalize_staged_download_rejects_empty_and_truncated_non_encoder_files_and_cleans_part() {
+        let dir = std::env::temp_dir().join(format!(
+            "accentflow-staged-dl-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("flow_lm_main_int8.onnx");
+        let tmp = dest.with_extension("part");
+
+        // Empty file must be rejected and cleaned up
+        fs::write(&tmp, b"").unwrap();
+        let err = finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 0, 1024, "deadbeef");
+        assert!(matches!(
+            err,
+            Err(ModelError::IncompleteDownload {
+                downloaded: 0,
+                expected: 1024,
+                ..
+            })
+        ));
+        assert!(!tmp.exists());
+        assert!(!dest.exists());
+
+        // Truncated non-encoder file when Content-Length is known must be rejected and cleaned up
+        fs::write(&tmp, b"partial-bytes").unwrap();
+        let err = finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 13, 1024, "deadbeef");
+        assert!(matches!(
+            err,
+            Err(ModelError::IncompleteDownload {
+                downloaded: 13,
+                expected: 1024,
+                ..
+            })
+        ));
+        assert!(!tmp.exists());
+        assert!(!dest.exists());
+
+        // Exact expected size publishes atomically
+        fs::write(&tmp, b"complete-data").unwrap();
+        finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 13, 13, "deadbeef").unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"complete-data");
+
+        // Unknown Content-Length (0) with non-empty body also publishes cleanly
+        fs::write(&tmp, b"chunked-body").unwrap();
+        finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 12, 0, "deadbeef").unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"chunked-body");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_ort_dlls_atomic_stages_both_dlls_and_requires_both_in_inspect() {
+        let dir = std::env::temp_dir().join(format!(
+            "accentflow-ort-extract-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let good_zip = dir.join("ort-good.zip");
+        {
+            let file = File::create(&good_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("onnxruntime-win-x64-1.32.0/lib/onnxruntime.dll", opts)
+                .unwrap();
+            writer.write_all(b"MZ-main-dll").unwrap();
+            writer
+                .start_file(
+                    "onnxruntime-win-x64-1.32.0/lib/onnxruntime_providers_shared.dll",
+                    opts,
+                )
+                .unwrap();
+            writer.write_all(b"MZ-prov-dll").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let runtime_dir = dir.join("runtime");
+        extract_ort_dlls_atomic(&good_zip, &runtime_dir).unwrap();
+        assert_eq!(fs::read(ort_dll_path(&dir)).unwrap(), b"MZ-main-dll");
+        assert_eq!(
+            fs::read(ort_providers_dll_path(&dir)).unwrap(),
+            b"MZ-prov-dll"
+        );
+        assert!(!ort_dll_path(&dir).with_extension("part").exists());
+        assert!(!ort_providers_dll_path(&dir).with_extension("part").exists());
+        assert!(inspect_model_pack(&dir).runtime_ready);
+
+        // Removing providers DLL must mark runtime_ready = false
+        fs::remove_file(ort_providers_dll_path(&dir)).unwrap();
+        assert!(!inspect_model_pack(&dir).runtime_ready);
+
+        // Incomplete ZIP missing providers DLL must fail explicitly
+        let bad_zip = dir.join("ort-bad.zip");
+        {
+            let file = File::create(&bad_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("onnxruntime-win-x64-1.32.0/lib/onnxruntime.dll", opts)
+                .unwrap();
+            writer.write_all(b"MZ-main-only").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_ort_dlls_atomic(&bad_zip, &runtime_dir),
+            Err(ModelError::Missing(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

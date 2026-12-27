@@ -419,6 +419,10 @@ pub struct DownloadProgressEvent {
     pub total_bytes: u64,
     pub overall_percent: f32,
     pub stage: String,
+    #[serde(default)]
+    pub step_index: usize,
+    #[serde(default)]
+    pub total_steps: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

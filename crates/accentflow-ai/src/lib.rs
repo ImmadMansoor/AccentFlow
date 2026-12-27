@@ -581,6 +581,7 @@ mod tests {
         // while leaving audioseal and htdemucs absent!
         std::fs::create_dir_all(models::ort_dll_path(&tmp).parent().unwrap()).unwrap();
         std::fs::write(models::ort_dll_path(&tmp), b"stub").unwrap();
+        std::fs::write(models::ort_providers_dll_path(&tmp), b"stub").unwrap();
         let tts_dir = models::pocket_tts_dir(&tmp);
         std::fs::create_dir_all(models::pocket_voices_dir(&tmp)).unwrap();
         for f in [

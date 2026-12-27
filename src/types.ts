@@ -285,6 +285,8 @@ export interface DownloadProgressEvent {
   total_bytes: number;
   overall_percent: number;
   stage: string;
+  step_index?: number;
+  total_steps?: number;
 }
 
 export interface TranscriptionProgressEvent {

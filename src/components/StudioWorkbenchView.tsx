@@ -583,18 +583,35 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
 
             {downloading && dlProgress && (
               <div className="mt-2.5 rounded-xl border border-slate-800 bg-[#0b0f19] p-2.5">
-                <div className="mb-1 flex justify-between text-[11px] text-slate-300">
-                  <span className="truncate">{dlProgress.asset_label}</span>
-                  <span className="font-mono text-cyan-300">
-                    {dlProgress.total_bytes > 0
-                      ? `${fmtMb(dlProgress.bytes_downloaded)} / ${fmtMb(dlProgress.total_bytes)}`
-                      : fmtMb(dlProgress.bytes_downloaded)}
+                <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                  <span className="truncate">
+                    {dlProgress.total_steps && dlProgress.total_steps > 1 && dlProgress.step_index
+                      ? `[${dlProgress.step_index}/${dlProgress.total_steps}] `
+                      : ""}
+                    {dlProgress.asset_label}
+                  </span>
+                  <span className="shrink-0 font-mono text-cyan-300">
+                    {dlProgress.stage === "connecting"
+                      ? "Connecting…"
+                      : dlProgress.stage === "extracting"
+                        ? "Extracting…"
+                        : dlProgress.total_bytes > 0
+                          ? `${fmtMb(dlProgress.bytes_downloaded)} / ${fmtMb(dlProgress.total_bytes)}`
+                          : fmtMb(dlProgress.bytes_downloaded)}
                   </span>
                 </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
                   <div
                     className="h-full rounded-full bg-cyan-400 transition-all duration-150"
-                    style={{ width: `${dlProgress.total_bytes ? 100 * dlProgress.bytes_downloaded / dlProgress.total_bytes : 0}%` }}
+                    style={{
+                      width: `${
+                        dlProgress.stage === "extracting"
+                          ? 95
+                          : dlProgress.total_bytes
+                            ? Math.min(100, (100 * dlProgress.bytes_downloaded) / dlProgress.total_bytes)
+                            : 0
+                      }%`,
+                    }}
                   />
                 </div>
               </div>
