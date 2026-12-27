@@ -1,3 +1,4 @@
+import type { ModelDownloads } from "../useModelDownloads";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -18,16 +19,15 @@ import {
 import { daemonApi, isTauriRuntime } from "../api";
 import {
   AUDITED_VOICES,
-  type DownloadProgressEvent,
   type HandsFreeClauseEvent,
   type HandsFreeLifecycleState,
   type LivePhraseResult,
   type LiveTelemetry,
-  type ModelPackStatus,
   type OutputMode,
 } from "../types";
 
 interface Props {
+  downloads: ModelDownloads;
   telemetry: LiveTelemetry;
   selectedOutputId: string;
   onSetOutputMode: (mode: OutputMode, outputId?: string | null) => Promise<void>;
@@ -39,6 +39,7 @@ type PttPhase = "idle" | "starting" | "recording" | "finishing";
 const MAX_PHRASE_SECS = 15;
 
 export const LivePhraseView: React.FC<Props> = ({
+  downloads,
   telemetry,
   selectedOutputId,
   onSetOutputMode,
@@ -49,9 +50,7 @@ export const LivePhraseView: React.FC<Props> = ({
   const [routeToVirtual, setRouteToVirtual] = useState<boolean>(false);
   const [previewOnSpeakers, setPreviewOnSpeakers] = useState<boolean>(true);
 
-  const [modelStatus, setModelStatus] = useState<ModelPackStatus | null>(null);
-  const [downloading, setDownloading] = useState(false);
-  const [dlProgress, setDlProgress] = useState<DownloadProgressEvent | null>(null);
+  const { modelStatus, downloading, download } = downloads;
 
   const [engineWarm, setEngineWarm] = useState(false);
   const [warming, setWarming] = useState(false);
@@ -92,12 +91,10 @@ export const LivePhraseView: React.FC<Props> = ({
   const refreshState = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [st, warm, hfState] = await Promise.all([
-        daemonApi.getModelStatus(),
+      const [warm, hfState] = await Promise.all([
         daemonApi.isLivePhraseWarm(),
         daemonApi.getHandsFreeLiveState(),
       ]);
-      setModelStatus(st);
       setEngineWarm(warm);
       setHandsFreeState(hfState);
     } catch (e) {
@@ -111,14 +108,11 @@ export const LivePhraseView: React.FC<Props> = ({
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlistenDl: (() => void) | undefined;
+
     let unlistenHf: (() => void) | undefined;
     let unlistenHfState: (() => void) | undefined;
     let unlistenHfWarn: (() => void) | undefined;
     let unlistenHfErr: (() => void) | undefined;
-    daemonApi.onDownloadProgress((ev) => setDlProgress(ev)).then((fn) => {
-      unlistenDl = fn;
-    });
     daemonApi
       .onHandsFreeClause((ev) => {
         setHandsFreeClauses((prev) => [ev, ...prev.slice(0, 11)]);
@@ -156,7 +150,6 @@ export const LivePhraseView: React.FC<Props> = ({
         unlistenHfErr = fn;
       });
     return () => {
-      unlistenDl?.();
       unlistenHf?.();
       unlistenHfState?.();
       unlistenHfWarn?.();
@@ -250,18 +243,9 @@ export const LivePhraseView: React.FC<Props> = ({
     }
   }, [telemetry.phrase_capture_capped, finalizeTake]);
 
-  const handleDownloadPack = async () => {
-    if (!isTauriRuntime() || downloading) return;
+  const handleDownloadPack = () => {
     setErrorMsg(null);
-    setDownloading(true);
-    try {
-      const st = await daemonApi.downloadCoreModels();
-      setModelStatus(st);
-    } catch (e) {
-      setErrorMsg(`Download failed: ${e}`);
-    } finally {
-      setDownloading(false);
-    }
+    return download("core");
   };
 
   const handleToggleWarmup = async () => {
@@ -475,12 +459,12 @@ export const LivePhraseView: React.FC<Props> = ({
                 {downloading ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Downloading ({Math.round(dlProgress?.overall_percent ?? 0)}%)...
+                    Downloading…
                   </>
                 ) : (
                   <>
                     <Download className="h-4 w-4" />
-                    Download Pocket TTS Pack (~165 MB)
+                    Download missing models (~840 MB full pack)
                   </>
                 )}
               </button>

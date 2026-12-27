@@ -14,6 +14,10 @@ pub const ORT_ZIP_URL: &str =
 pub const SILERO_VAD_URL: &str =
     "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx";
 
+const ENCODER_FILE: &str = "encoder-model.int8.onnx";
+const ENCODER_BYTES: u64 = 636_386_400;
+const ENCODER_SHA256: &str = "4aa078000b297e76b2620d1d07becfb1fd612971845fd3e27fcca35e9114d89d";
+
 pub const PARAKEET_BASE_URL: &str =
     "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main";
 
@@ -132,6 +136,10 @@ pub fn lookup_audited_voice(voice_id: &str) -> Option<&'static AuditedVoiceEntry
 
 #[derive(Debug, Error)]
 pub enum ModelError {
+    #[error("Another model download is running. Wait for it to finish, then retry.")]
+    Busy,
+    #[error("Parakeet encoder verification failed. Retry the download.")]
+    InvalidEncoder,
     #[error("HTTP download error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("Filesystem error: {0}")]
@@ -186,9 +194,32 @@ pub fn htdemucs_model_path(models_dir: &Path) -> PathBuf {
         .join("htdemucs_ft_vocals_fp16weights.onnx")
 }
 
+// All download commands share staging paths. Hold the OS lock through publication,
+// even if the originating webview reloads or another portable instance starts.
+fn lock_download(dir: &Path) -> Result<File, ModelError> {
+    fs::create_dir_all(dir)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".download.lock"))?;
+    lock.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => ModelError::Busy,
+        std::fs::TryLockError::Error(e) => ModelError::Io(e),
+    })?;
+    Ok(lock)
+}
+
+fn is_encoder(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ENCODER_FILE)
+}
+
 fn file_size_if_exists(path: &Path) -> (bool, u64) {
     match fs::metadata(path) {
-        Ok(m) if m.is_file() && m.len() > 0 => (true, m.len()),
+        Ok(m) if m.is_file() && m.len() > 0 && (!is_encoder(path) || m.len() == ENCODER_BYTES) => {
+            (true, m.len())
+        }
         _ => (false, 0),
     }
 }
@@ -336,6 +367,14 @@ where
         fs::create_dir_all(parent)?;
     }
     let tmp_path = dest.with_extension("part");
+    on_progress(DownloadProgressEvent {
+        asset_id: asset_id.into(),
+        asset_label: asset_label.into(),
+        bytes_downloaded: 0,
+        total_bytes: 0,
+        overall_percent: step_idx as f32 / total_steps as f32 * 100.0,
+        stage: "connecting".into(),
+    });
     let resp = client.get(url).send().await?.error_for_status()?;
     let total_bytes = resp.content_length().unwrap_or(0);
 
@@ -372,9 +411,12 @@ where
 
     file.flush()?;
     drop(file);
-    fs::rename(&tmp_path, dest)?;
-
     let hash_hex = format!("{:x}", hasher.finalize());
+    if is_encoder(dest) && (downloaded != ENCODER_BYTES || hash_hex != ENCODER_SHA256) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ModelError::InvalidEncoder);
+    }
+    fs::rename(&tmp_path, dest)?;
     on_progress(DownloadProgressEvent {
         asset_id: asset_id.into(),
         asset_label: asset_label.into(),
@@ -396,6 +438,7 @@ pub async fn download_core_model_pack<F>(
 where
     F: FnMut(DownloadProgressEvent),
 {
+    let _lock = lock_download(models_dir)?;
     let client = reqwest::Client::builder()
         .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
         .build()?;
@@ -582,6 +625,7 @@ pub async fn download_audioseal_addon<F>(
 where
     F: FnMut(DownloadProgressEvent),
 {
+    let _lock = lock_download(models_dir)?;
     let client = reqwest::Client::builder()
         .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
         .build()?;
@@ -643,6 +687,7 @@ pub async fn download_htdemucs_addon<F>(
 where
     F: FnMut(DownloadProgressEvent),
 {
+    let _lock = lock_download(models_dir)?;
     let client = reqwest::Client::builder()
         .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
         .build()?;
@@ -697,6 +742,21 @@ mod tests {
             provenance: "",
         }];
         assert!(validate_voice_allowlist(&no_prov).is_err());
+    }
+
+    #[test]
+    fn concurrent_downloads_are_excluded_and_truncated_encoder_is_retryable() {
+        let dir = std::env::temp_dir().join(format!("accentflow-download-{}", std::process::id()));
+        let lock = lock_download(&dir).unwrap();
+        assert!(matches!(lock_download(&dir), Err(ModelError::Busy)));
+        drop(lock);
+        drop(lock_download(&dir).unwrap());
+        let encoder = dir.join(ENCODER_FILE);
+        fs::write(&encoder, b"incomplete").unwrap();
+        assert!(!file_size_if_exists(&encoder).0);
+        fs::remove_file(encoder).unwrap();
+        fs::remove_file(dir.join(".download.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

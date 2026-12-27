@@ -1,3 +1,4 @@
+import type { ModelDownloads } from "../useModelDownloads";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -22,10 +23,8 @@ import {
 import { daemonApi, isTauriRuntime } from "../api";
 import {
   AUDITED_VOICES,
-  type DownloadProgressEvent,
   type DubExportFormat,
   type DubProgressEvent,
-  type ModelPackStatus,
   type StudioDubResult,
   type StudioTranscript,
   type TranscriptSegment,
@@ -34,6 +33,7 @@ import {
 } from "../types";
 
 interface Props {
+  downloads: ModelDownloads;
   lastRecordingPath: string | null;
 }
 
@@ -47,7 +47,7 @@ function fmtMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
+export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingPath }) => {
   const [qualityMode, setQualityMode] = useState<"fast" | "quality">("fast");
   const [keepMusic, setKeepMusic] = useState(false);
   const [watermarkEnabled, setWatermarkEnabled] = useState(false);
@@ -59,9 +59,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
   const [videoOverrunPolicy, setVideoOverrunPolicy] = useState<VideoOverrunPolicy>("reject");
 
   // Phase 2 live state
-  const [modelStatus, setModelStatus] = useState<ModelPackStatus | null>(null);
-  const [downloading, setDownloading] = useState(false);
-  const [dlProgress, setDlProgress] = useState<DownloadProgressEvent | null>(null);
+  const { modelStatus, downloading, download, dlProgress } = downloads;
 
   const [selectedMediaPath, setSelectedMediaPath] = useState<string>("");
   const [transcribing, setTranscribing] = useState(false);
@@ -80,29 +78,12 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
   const [dubProgress, setDubProgress] = useState<DubProgressEvent | null>(null);
   const [dubResult, setDubResult] = useState<StudioDubResult | null>(null);
 
-  const refreshModelStatus = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    try {
-      const st = await daemonApi.getModelStatus();
-      setModelStatus(st);
-    } catch (e) {
-      setErrorMsg(String(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshModelStatus();
-  }, [refreshModelStatus]);
-
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlistenDl: (() => void) | undefined;
+
     let unlistenTx: (() => void) | undefined;
     let unlistenDub: (() => void) | undefined;
 
-    daemonApi.onDownloadProgress((ev) => setDlProgress(ev)).then((fn) => {
-      unlistenDl = fn;
-    });
     daemonApi.onTranscriptionProgress((ev) => setTxProgress(ev)).then((fn) => {
       unlistenTx = fn;
     });
@@ -111,7 +92,6 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
     });
 
     return () => {
-      unlistenDl?.();
       unlistenTx?.();
       unlistenDub?.();
     };
@@ -129,18 +109,9 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
       .filter((p) => p.from.length > 0 && p.to.length > 0);
   }, [glossaryText]);
 
-  const handleDownloadModels = async () => {
-    if (!isTauriRuntime() || downloading) return;
+  const handleDownloadModels = () => {
     setErrorMsg(null);
-    setDownloading(true);
-    try {
-      const updated = await daemonApi.downloadCoreModels();
-      setModelStatus(updated);
-    } catch (e) {
-      setErrorMsg(`Model download failed: ${e}`);
-    } finally {
-      setDownloading(false);
-    }
+    return download("core");
   };
 
   const handlePickMedia = async () => {
@@ -269,21 +240,9 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
     }
   };
 
-  const handleDownloadAddon = async (kind: "audioseal" | "htdemucs") => {
-    if (!isTauriRuntime() || downloading) return;
+  const handleDownloadAddon = (kind: "audioseal" | "htdemucs") => {
     setErrorMsg(null);
-    setDownloading(true);
-    try {
-      const updated =
-        kind === "audioseal"
-          ? await daemonApi.downloadAudioSeal()
-          : await daemonApi.downloadHtDemucs();
-      setModelStatus(updated);
-    } catch (e) {
-      setErrorMsg(`Add-on download failed: ${e}`);
-    } finally {
-      setDownloading(false);
-    }
+    return download(kind);
   };
 
   const filteredVoices = AUDITED_VOICES.filter((v) => v.accent === accentFilter);
@@ -611,7 +570,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
                 {downloading ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Downloading ({Math.round(dlProgress?.overall_percent ?? 0)}%)...
+                    Downloading…
                   </>
                 ) : (
                   <>
@@ -629,13 +588,13 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
                   <span className="font-mono text-cyan-300">
                     {dlProgress.total_bytes > 0
                       ? `${fmtMb(dlProgress.bytes_downloaded)} / ${fmtMb(dlProgress.total_bytes)}`
-                      : `${Math.round(dlProgress.overall_percent)}%`}
+                      : fmtMb(dlProgress.bytes_downloaded)}
                   </span>
                 </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
                   <div
                     className="h-full rounded-full bg-cyan-400 transition-all duration-150"
-                    style={{ width: `${Math.min(100, dlProgress.overall_percent)}%` }}
+                    style={{ width: `${dlProgress.total_bytes ? 100 * dlProgress.bytes_downloaded / dlProgress.total_bytes : 0}%` }}
                   />
                 </div>
               </div>

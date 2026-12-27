@@ -1,3 +1,4 @@
+import { DownloadStatus, useModelDownloads } from "./useModelDownloads";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   Cpu,
@@ -62,6 +63,7 @@ const EMPTY_TELEMETRY: LiveTelemetry = {
 };
 
 export const App: React.FC = () => {
+  const downloads = useModelDownloads();
   const [tab, setTab] = useState<ActiveTab>("live_mic");
   const [daemonConnected, setDaemonConnected] = useState(false);
   const [daemonPid, setDaemonPid] = useState<number | null>(null);
@@ -279,6 +281,7 @@ export const App: React.FC = () => {
               <div className="text-[10px] text-slate-400">Fast vs. Quality • Video/Audio</div>
             </div>
           </button>
+          <DownloadStatus job={downloads} />
         </nav>
 
         {/* Two-Process Split Daemon Status + Zero-VRAM Tray Action */}
@@ -370,6 +373,7 @@ export const App: React.FC = () => {
 
           {tab === "live_phrase" && (
             <LivePhraseView
+              downloads={downloads}
               telemetry={telemetry}
               selectedOutputId={selectedOutputId}
               onSetOutputMode={handleSetOutputMode}
@@ -378,7 +382,7 @@ export const App: React.FC = () => {
           )}
 
           {tab === "studio" && (
-            <StudioWorkbenchView lastRecordingPath={telemetry.last_recording_path} />
+            <StudioWorkbenchView downloads={downloads} lastRecordingPath={telemetry.last_recording_path} />
           )}
         </div>
       </main>
