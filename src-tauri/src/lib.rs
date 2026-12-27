@@ -2,7 +2,7 @@ mod handsfree;
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use accentflow_ai::live_vad::{LiveVadConfig, StreamingSileroVad};
@@ -53,54 +53,146 @@ fn find_daemon_executable() -> Option<PathBuf> {
     None
 }
 
-async fn send_raw_once(cmd: &DaemonCommand) -> Result<DaemonResponse, String> {
-    let client = ClientOptions::new()
-        .open(DAEMON_PIPE_NAME)
-        .map_err(|e| format!("Daemon pipe unreachable: {e}"))?;
+const WIN32_ERROR_FILE_NOT_FOUND: i32 = 2;
+const WIN32_ERROR_PIPE_BUSY: i32 = 231;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PipeIpcError {
+    /// Named pipe does not exist yet (`ERROR_FILE_NOT_FOUND`) — safe to enter serialized spawn.
+    DaemonAbsent(String),
+    /// Named pipe exists but is momentarily busy (`ERROR_PIPE_BUSY`) — retry connect with backoff, NEVER spawn!
+    PipeBusy(String),
+    /// Error occurred while opening (other OS error) or AFTER sending the command (write/read/timeout).
+    /// NEVER spawn a new daemon or blindly replay state-changing commands on `PostSend`!
+    PostSend(String),
+}
+
+impl PipeIpcError {
+    fn into_message(self) -> String {
+        match self {
+            PipeIpcError::DaemonAbsent(m)
+            | PipeIpcError::PipeBusy(m)
+            | PipeIpcError::PostSend(m) => m,
+        }
+    }
+}
+
+fn classify_pipe_open_error(err: &std::io::Error) -> PipeIpcError {
+    match err.raw_os_error() {
+        Some(WIN32_ERROR_FILE_NOT_FOUND) => {
+            PipeIpcError::DaemonAbsent(format!("Daemon pipe unreachable: {err}"))
+        }
+        Some(WIN32_ERROR_PIPE_BUSY) => {
+            PipeIpcError::PipeBusy(format!("Daemon pipe busy: {err}"))
+        }
+        _ => PipeIpcError::PostSend(format!("Daemon pipe open failed: {err}")),
+    }
+}
+
+fn daemon_start_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn open_daemon_pipe_with_busy_retry() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, PipeIpcError> {
+    // Retry ONLY transient `ERROR_PIPE_BUSY` with short bounded backoff before concluding failure.
+    const BUSY_BACKOFF_MS: [u64; 8] = [10, 15, 25, 40, 50, 75, 100, 120];
+    for (attempt, &delay_ms) in BUSY_BACKOFF_MS.iter().enumerate() {
+        match ClientOptions::new().open(DAEMON_PIPE_NAME) {
+            Ok(client) => return Ok(client),
+            Err(e) => match classify_pipe_open_error(&e) {
+                PipeIpcError::PipeBusy(msg) => {
+                    if attempt + 1 == BUSY_BACKOFF_MS.len() {
+                        return Err(PipeIpcError::PipeBusy(msg));
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                other => return Err(other),
+            },
+        }
+    }
+    Err(PipeIpcError::PipeBusy("Daemon pipe busy".into()))
+}
+
+async fn send_raw_classified(cmd: &DaemonCommand) -> Result<DaemonResponse, PipeIpcError> {
+    let client = open_daemon_pipe_with_busy_retry().await?;
 
     let (reader, mut writer) = tokio::io::split(client);
-    let mut payload = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
+    let mut payload = serde_json::to_string(cmd)
+        .map_err(|e| PipeIpcError::PostSend(e.to_string()))?;
     payload.push('\n');
 
     writer
         .write_all(payload.as_bytes())
         .await
-        .map_err(|e| format!("Pipe write failed: {e}"))?;
+        .map_err(|e| PipeIpcError::PostSend(format!("Pipe write failed: {e}")))?;
     writer
         .flush()
         .await
-        .map_err(|e| format!("Pipe flush failed: {e}"))?;
+        .map_err(|e| PipeIpcError::PostSend(format!("Pipe flush failed: {e}")))?;
 
     let mut lines = BufReader::new(reader).lines();
     let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
         .await
-        .map_err(|_| "Daemon IPC timeout".to_string())?
-        .map_err(|e| format!("Pipe read failed: {e}"))?
-        .ok_or_else(|| "Daemon closed IPC connection".to_string())?;
+        .map_err(|_| PipeIpcError::PostSend("Daemon IPC timeout".to_string()))?
+        .map_err(|e| PipeIpcError::PostSend(format!("Pipe read failed: {e}")))?
+        .ok_or_else(|| PipeIpcError::PostSend("Daemon closed IPC connection".to_string()))?;
 
-    serde_json::from_str::<DaemonResponse>(&line).map_err(|e| format!("Bad IPC response: {e}"))
+    serde_json::from_str::<DaemonResponse>(&line)
+        .map_err(|e| PipeIpcError::PostSend(format!("Bad IPC response: {e}")))
+}
+
+async fn send_raw_once(cmd: &DaemonCommand) -> Result<DaemonResponse, String> {
+    send_raw_classified(cmd)
+        .await
+        .map_err(PipeIpcError::into_message)
+}
+
+/// Ensure exactly one `audio-daemon.exe` is running via a serialized startup mutex:
+/// - Rechecks pipe readiness inside the lock using read-only `Ping` before spawning.
+/// - Spawns at most one sibling `audio-daemon.exe` and waits for `Pong` inside the lock.
+/// - Never replays the caller's state-changing command!
+async fn ensure_daemon_running(first_err: String) -> Result<(), String> {
+    let _guard = daemon_start_lock().lock().await;
+
+    // Recheck inside lock: a concurrent caller may have already started the daemon!
+    match send_raw_classified(&DaemonCommand::Ping).await {
+        Ok(DaemonResponse::Pong { .. }) => return Ok(()),
+        Ok(_) => return Ok(()),
+        Err(PipeIpcError::DaemonAbsent(_)) => {}
+        Err(other) => return Err(other.into_message()),
+    }
+
+    let Some(daemon_exe) = find_daemon_executable() else {
+        return Err(format!(
+            "audio-daemon.exe is missing beside accentflow.exe ({first_err})"
+        ));
+    };
+
+    Command::new(daemon_exe)
+        .spawn()
+        .map_err(|e| format!("Failed to launch audio-daemon.exe: {e}"))?;
+
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(DaemonResponse::Pong { .. }) = send_raw_classified(&DaemonCommand::Ping).await {
+            return Ok(());
+        }
+    }
+
+    Err("Launched audio-daemon.exe, but it did not answer Ping within 2.5s".into())
 }
 
 async fn send_to_daemon(cmd: DaemonCommand) -> Result<DaemonResponse, String> {
-    match send_raw_once(&cmd).await {
+    match send_raw_classified(&cmd).await {
         Ok(resp) => Ok(resp),
-        Err(first_err) => {
-            // Auto-spawn pure-Rust zero-VRAM audio-daemon.exe if packaged beside accentflow.exe
-            if let Some(daemon_exe) = find_daemon_executable() {
-                let _ = Command::new(daemon_exe).spawn();
-                for _ in 0..15 {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    if let Ok(resp) = send_raw_once(&cmd).await {
-                        return Ok(resp);
-                    }
-                }
-                send_raw_once(&cmd).await
-            } else {
-                Err(format!(
-                    "audio-daemon.exe is missing beside accentflow.exe ({first_err})"
-                ))
-            }
+        Err(PipeIpcError::DaemonAbsent(first_err)) => {
+            // Only spawn when the pipe genuinely does not exist (`ERROR_FILE_NOT_FOUND`),
+            // never on busy pipe or post-send timeout (which must not replay state-changing commands).
+            ensure_daemon_running(first_err).await?;
+            send_raw_once(&cmd).await
         }
+        Err(other) => Err(other.into_message()),
     }
 }
 
@@ -933,4 +1025,30 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running AccentFlow Studio UI");
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn pipe_open_error_classification_separates_absent_busy_and_other() {
+        let not_found = std::io::Error::from_raw_os_error(WIN32_ERROR_FILE_NOT_FOUND);
+        assert!(matches!(
+            classify_pipe_open_error(&not_found),
+            PipeIpcError::DaemonAbsent(_)
+        ));
+
+        let busy = std::io::Error::from_raw_os_error(WIN32_ERROR_PIPE_BUSY);
+        assert!(matches!(
+            classify_pipe_open_error(&busy),
+            PipeIpcError::PipeBusy(_)
+        ));
+
+        let denied = std::io::Error::from_raw_os_error(5);
+        assert!(matches!(
+            classify_pipe_open_error(&denied),
+            PipeIpcError::PostSend(_)
+        ));
+    }
 }

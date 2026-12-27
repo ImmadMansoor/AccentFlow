@@ -10,11 +10,40 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ServerOptions;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_QUIT,
 };
+
+const DAEMON_SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\AccentFlowAudioDaemonSingleInstanceV1");
+
+/// Process-lifetime Win32 named kernel mutex guard guaranteeing at most one `audio-daemon.exe`
+/// per desktop session can initialize an `AudioEngine`, tray icon, or Named Pipe server.
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn acquire_single_instance_mutex(name: PCWSTR) -> Result<Option<SingleInstanceGuard>, String> {
+    unsafe {
+        let handle = CreateMutexW(None, false, name)
+            .map_err(|e| format!("CreateMutexW failed: {e}"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return Ok(None);
+        }
+        Ok(Some(SingleInstanceGuard(handle)))
+    }
+}
 
 fn build_tray_rgba_icon() -> Icon {
     // 32x32 crisp cyan-on-navy waveform badge (zero external asset needed)
@@ -299,17 +328,33 @@ async fn run_named_pipe_server(
     shutdown: Arc<AtomicBool>,
     main_tid: u32,
 ) {
-    let mut is_first = true;
+    // Preserve `first_pipe_instance(true)` strictly until initial pipe creation SUCCEEDS!
+    // Never downgrade exclusivity and join an already-owned pipe.
+    let mut first_created = false;
     while !shutdown.load(Ordering::Relaxed) {
         let mut opts = ServerOptions::new();
-        opts.first_pipe_instance(is_first);
-        is_first = false;
+        opts.first_pipe_instance(!first_created);
 
         let server = match opts.create(DAEMON_PIPE_NAME) {
-            Ok(s) => s,
+            Ok(s) => {
+                first_created = true;
+                s
+            }
             Err(e) => {
-                tracing::error!("Failed to create named pipe {DAEMON_PIPE_NAME}: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if !first_created {
+                    tracing::error!(
+                        "Exclusive first-instance pipe creation failed for {DAEMON_PIPE_NAME}: {e}; exiting."
+                    );
+                    shutdown.store(true, Ordering::SeqCst);
+                    unsafe {
+                        let _ = PostThreadMessageW(main_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                    break;
+                }
+                tracing::error!(
+                    "Failed to create subsequent named pipe instance {DAEMON_PIPE_NAME}: {e}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 continue;
             }
         };
@@ -349,6 +394,19 @@ async fn run_named_pipe_server(
 }
 
 fn main() {
+    // Enforce single daemon ownership per desktop session BEFORE creating engine, pipe, or tray!
+    let _instance_guard = match acquire_single_instance_mutex(DAEMON_SINGLE_INSTANCE_MUTEX) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            // Another audio-daemon.exe already owns this session; exit cleanly without joining pipe.
+            return;
+        }
+        Err(e) => {
+            eprintln!("audio-daemon single-instance lock failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -422,4 +480,30 @@ fn main() {
     }
 
     engine.lock().unwrap().stop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_mutex_allows_one_owner_and_releases_on_drop() {
+        let test_name = w!("Local\\AccentFlowAudioDaemonUnitTestMutexV1");
+        let first = acquire_single_instance_mutex(test_name)
+            .expect("first acquire must succeed")
+            .expect("first owner must obtain mutex");
+        let second = acquire_single_instance_mutex(test_name)
+            .expect("second acquire must not error");
+        assert!(
+            second.is_none(),
+            "second simultaneous daemon must see ERROR_ALREADY_EXISTS and exit without ownership"
+        );
+        drop(first);
+        let third = acquire_single_instance_mutex(test_name)
+            .expect("acquire after drop must succeed");
+        assert!(
+            third.is_some(),
+            "new daemon must acquire ownership cleanly after previous owner exits"
+        );
+    }
 }
