@@ -11,6 +11,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build.workspace = true
 
+[features]
+# Production standalone build embeds ../dist assets into accentflow.exe (disables localhost:1420 devUrl).
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 accentflow-protocol = { path = "../crates/accentflow-protocol" }
 accentflow-ai = { path = "../crates/accentflow-ai" }

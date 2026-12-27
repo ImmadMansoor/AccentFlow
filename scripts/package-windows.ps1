@@ -22,9 +22,11 @@ try {
     npm run build
     if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
 
-    Write-Host "=== 2. Locked Rust Release Build (audio-daemon + accentflow) ===" -ForegroundColor Cyan
-    cargo build --release --locked --bin audio-daemon --bin accentflow
-    if ($LASTEXITCODE -ne 0) { throw "cargo release build failed" }
+    Write-Host "=== 2. Locked Rust Release Build (audio-daemon + embedded-asset accentflow) ===" -ForegroundColor Cyan
+    cargo build --release --locked -p audio-daemon --bin audio-daemon
+    if ($LASTEXITCODE -ne 0) { throw "audio-daemon release build failed" }
+    cargo build --release --locked -p accentflow --bin accentflow --features custom-protocol
+    if ($LASTEXITCODE -ne 0) { throw "accentflow release build failed" }
 
     $stageDir = Join-Path $repoRoot "$OutDir\AccentFlow-win-x64-portable"
     if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
@@ -53,7 +55,7 @@ try {
         "Tree:   $treeState"
         "Rustc:  $rustcVer"
         "Cargo:  $cargoVer"
-        "Command: cargo build --release --locked --bin audio-daemon --bin accentflow"
+        "Command: cargo build --release --locked -p audio-daemon --bin audio-daemon && cargo build --release --locked -p accentflow --bin accentflow --features custom-protocol"
         "Note: External FFmpeg (optional for MP3/MP4) and local ONNX packs are downloaded/provided separately."
     ) | Set-Content (Join-Path $stageDir "BUILD-INFO.txt")
 

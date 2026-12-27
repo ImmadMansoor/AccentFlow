@@ -30,13 +30,15 @@ jobs:
       - name: Run Rust Workspace Unit Tests (DSP, Exclusive Mixer, Resampler, VAD, TN, Voices, FLAC, Video Boundary, AudioSeal)
         run: cargo test --workspace --locked
 
-      - name: Build Locked Release Two-Process Binaries (audio-daemon + accentflow)
-        run: cargo build --workspace --release --locked
+      - name: Build Locked Release Two-Process Binaries (audio-daemon + embedded-asset accentflow)
+        run: |
+          cargo build --release --locked -p audio-daemon --bin audio-daemon
+          cargo build --release --locked -p accentflow --bin accentflow --features custom-protocol
 
       - name: CI Gate — Zero CMake / LLVM / GPL espeak / ring in Cargo Tree (with exit-code check)
         shell: pwsh
         run: |
-          $tree = cargo tree --workspace --locked 2>&1
+          $tree = cargo tree --workspace --features accentflow/custom-protocol --locked 2>&1
           if ($LASTEXITCODE -ne 0) {
             Write-Error "cargo tree failed with exit code $LASTEXITCODE:`n$tree"
             exit 1
