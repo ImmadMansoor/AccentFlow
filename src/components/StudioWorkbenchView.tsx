@@ -218,7 +218,9 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
         pairs,
         exportFormat,
         selectedMediaPath || null,
-        transcript?.duration_sec ?? 0
+        transcript?.duration_sec ?? 0,
+        keepMusic,
+        watermarkEnabled
       );
       if (res) {
         setDubResult(res);
@@ -232,6 +234,23 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
       setErrorMsg(`Dubbing failed: ${e}`);
     } finally {
       setDubbing(false);
+    }
+  };
+
+  const handleDownloadAddon = async (kind: "audioseal" | "htdemucs") => {
+    if (!isTauriRuntime() || downloading) return;
+    setErrorMsg(null);
+    setDownloading(true);
+    try {
+      const updated =
+        kind === "audioseal"
+          ? await daemonApi.downloadAudioSeal()
+          : await daemonApi.downloadHtDemucs();
+      setModelStatus(updated);
+    } catch (e) {
+      setErrorMsg(`Add-on download failed: ${e}`);
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -417,38 +436,64 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
             )}
           </div>
 
-          {/* Pipeline Toggles */}
+          {/* Pipeline Toggles (Phase 4 Opt-In Add-Ons) */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#111622] p-3.5">
-              <div className="flex items-center gap-2.5">
-                <Music2 className="h-4 w-4 text-indigo-400" />
-                <div>
-                  <div className="text-xs font-semibold text-slate-200">Keep Background Music</div>
-                  <div className="text-[11px] text-slate-400">HTDemucs v4 (MIT, Phase 4)</div>
+            <div className="rounded-xl border border-slate-800 bg-[#111622] p-3.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <Music2 className="h-4 w-4 text-indigo-400" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-200">Keep Background Music</div>
+                    <div className="text-[11px] text-slate-400">
+                      HTDemucs v4 (MIT • 3.5–5 GB RAM on x86)
+                    </div>
+                  </div>
                 </div>
+                <input
+                  type="checkbox"
+                  checked={keepMusic}
+                  onChange={(e) => setKeepMusic(e.target.checked)}
+                  className="h-4 w-4 cursor-pointer accent-indigo-500"
+                />
               </div>
-              <input
-                type="checkbox"
-                checked={keepMusic}
-                onChange={(e) => setKeepMusic(e.target.checked)}
-                className="h-4 w-4 cursor-pointer accent-indigo-500"
-              />
+              {isTauriRuntime() && !modelStatus?.htdemucs_ready && (
+                <button
+                  onClick={() => handleDownloadAddon("htdemucs")}
+                  disabled={downloading}
+                  className="mt-2.5 w-full cursor-pointer rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-40"
+                >
+                  Download HTDemucs Add-On (~166 MB)
+                </button>
+              )}
             </div>
 
-            <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#111622] p-3.5">
-              <div className="flex items-center gap-2.5">
-                <Cpu className="h-4 w-4 text-cyan-400" />
-                <div>
-                  <div className="text-xs font-semibold text-slate-200">AudioSeal Watermark</div>
-                  <div className="text-[11px] text-slate-400">16 kHz residual (Phase 4)</div>
+            <div className="rounded-xl border border-slate-800 bg-[#111622] p-3.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <Cpu className="h-4 w-4 text-cyan-400" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-200">AudioSeal Watermark</div>
+                    <div className="text-[11px] text-slate-400">
+                      16 kHz residual (preserves 48 kHz studio air)
+                    </div>
+                  </div>
                 </div>
+                <input
+                  type="checkbox"
+                  checked={watermarkEnabled}
+                  onChange={(e) => setWatermarkEnabled(e.target.checked)}
+                  className="h-4 w-4 cursor-pointer accent-cyan-500"
+                />
               </div>
-              <input
-                type="checkbox"
-                checked={watermarkEnabled}
-                onChange={(e) => setWatermarkEnabled(e.target.checked)}
-                className="h-4 w-4 cursor-pointer accent-cyan-500"
-              />
+              {isTauriRuntime() && !modelStatus?.audioseal_ready && (
+                <button
+                  onClick={() => handleDownloadAddon("audioseal")}
+                  disabled={downloading}
+                  className="mt-2.5 w-full cursor-pointer rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-40"
+                >
+                  Download AudioSeal Add-On (~57 MB)
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -861,7 +906,9 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
                 {dubResult.segments.length} aligned segments •{" "}
                 {dubResult.overflow_count === 0
                   ? "Zero timeline overflow conflicts"
-                  : `${dubResult.overflow_count} tight segments capped at 1.25× (trim text to tighten)`}
+                  : `${dubResult.overflow_count} tight segments capped at 1.25×`}
+                {dubResult.music_preserved ? " • Music Preserved" : ""}
+                {dubResult.watermark_applied ? " • AudioSeal Watermarked" : ""}
               </span>
             </div>
           )}

@@ -55,6 +55,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &preview_wav,
         None,
         tx.duration_sec,
+        false,
+        false,
         |ev| println!("  [{:5.1}%] [{}] {}", ev.percent, ev.stage, ev.detail),
     )?;
     println!(

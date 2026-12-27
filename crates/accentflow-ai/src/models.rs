@@ -23,6 +23,16 @@ pub const POCKET_TTS_ONNX_BASE_URL: &str =
 pub const POCKET_TTS_VOICES_BASE_URL: &str =
     "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings";
 
+pub const AUDIOSEAL_BASE_URL: &str =
+    "https://huggingface.co/eigami/audioseal-onnx/resolve/main";
+pub const AUDIOSEAL_GENERATOR_SHA256: &str =
+    "6fbc281825a1177c3f251c5be0f7711ad47ece3524d32375f710a2bf6b0d9c09";
+pub const AUDIOSEAL_DETECTOR_SHA256: &str =
+    "c7de6655cd6d9c540afaf802ce02f8449eedc09f1cf95cfe95669b7790f5b552";
+
+pub const HTDEMUCS_VOCALS_URL: &str =
+    "https://huggingface.co/StemSplitio/htdemucs-ft-vocals-onnx/resolve/main/htdemucs_ft_vocals_fp16weights.onnx";
+
 /// Hardcoded Commercial-Safe Voice Allowlist (CC0 & CC-BY-4.0 ONLY).
 /// All CC-BY-NC voices (e.g., `cosette` / Expresso, `jean` / EARS) are strictly excluded.
 #[derive(Debug, Clone, Copy)]
@@ -93,6 +103,16 @@ pub fn pocket_voices_dir(models_dir: &Path) -> PathBuf {
     pocket_tts_dir(models_dir).join("voices")
 }
 
+pub fn audioseal_dir(models_dir: &Path) -> PathBuf {
+    models_dir.join("audioseal-onnx")
+}
+
+pub fn htdemucs_model_path(models_dir: &Path) -> PathBuf {
+    models_dir
+        .join("htdemucs-vocals")
+        .join("htdemucs_ft_vocals_fp16weights.onnx")
+}
+
 fn file_size_if_exists(path: &Path) -> (bool, u64) {
     match fs::metadata(path) {
         Ok(m) if m.is_file() && m.len() > 0 => (true, m.len()),
@@ -152,6 +172,12 @@ pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
         tts_bytes += sz;
     }
 
+    let (as_gen_ok, as_gen_bytes) = file_size_if_exists(&audioseal_dir(models_dir).join("generator.onnx"));
+    let (_, as_det_bytes) = file_size_if_exists(&audioseal_dir(models_dir).join("detector.onnx"));
+    let audioseal_ready = as_gen_ok;
+
+    let (ht_ok, ht_bytes) = file_size_if_exists(&htdemucs_model_path(models_dir));
+
     let assets = vec![
         ModelAssetStatus {
             id: "onnxruntime_cpu".into(),
@@ -185,6 +211,22 @@ pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
             size_bytes: tts_bytes,
             expected_mb: 165.0,
         },
+        ModelAssetStatus {
+            id: "audioseal_onnx".into(),
+            label: "Meta AudioSeal Watermarker (Optional Provenance Add-On)".into(),
+            license: "MIT".into(),
+            installed: audioseal_ready,
+            size_bytes: as_gen_bytes + as_det_bytes,
+            expected_mb: 57.0,
+        },
+        ModelAssetStatus {
+            id: "htdemucs_vocals".into(),
+            label: "HTDemucs v4 Vocals Specialist (Optional Music Preservation)".into(),
+            license: "MIT".into(),
+            installed: ht_ok,
+            size_bytes: ht_bytes,
+            expected_mb: 166.0,
+        },
     ];
 
     let total_installed_bytes: u64 = assets.iter().map(|a| a.size_bytes).sum();
@@ -195,6 +237,8 @@ pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
         vad_ready: vad_ok,
         asr_ready: pk_ok,
         tts_ready: tts_ok,
+        audioseal_ready,
+        htdemucs_ready: ht_ok,
         all_phase2_ready,
         all_phase3_ready: all_phase2_ready && tts_ok,
         total_installed_mb: total_installed_bytes as f32 / (1024.0 * 1024.0),
@@ -454,6 +498,96 @@ where
     F: FnMut(DownloadProgressEvent),
 {
     download_core_model_pack(models_dir, on_progress).await
+}
+
+/// Phase 4 Optional Add-On: Download MIT Meta AudioSeal ONNX (generator + optional detector) with SHA-256 verification.
+pub async fn download_audioseal_addon<F>(
+    models_dir: &Path,
+    include_detector: bool,
+    mut on_progress: F,
+) -> Result<ModelPackStatus, ModelError>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    let client = reqwest::Client::builder()
+        .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
+        .build()?;
+    let dir = audioseal_dir(models_dir);
+    let total_steps = if include_detector { 2 } else { 1 };
+
+    let gen_dest = dir.join("generator.onnx");
+    if !file_size_if_exists(&gen_dest).0 {
+        let sha = download_file_atomic(
+            &client,
+            &format!("{AUDIOSEAL_BASE_URL}/generator.onnx"),
+            &gen_dest,
+            "audioseal_onnx",
+            "Meta AudioSeal Generator ONNX (~57 MB)",
+            0,
+            total_steps,
+            &mut on_progress,
+        )
+        .await?;
+        if sha != AUDIOSEAL_GENERATOR_SHA256 {
+            let _ = fs::remove_file(&gen_dest);
+            return Err(ModelError::Missing(format!(
+                "AudioSeal generator SHA-256 mismatch: expected {AUDIOSEAL_GENERATOR_SHA256}, got {sha}"
+            )));
+        }
+    }
+
+    if include_detector {
+        let det_dest = dir.join("detector.onnx");
+        if !file_size_if_exists(&det_dest).0 {
+            let sha = download_file_atomic(
+                &client,
+                &format!("{AUDIOSEAL_BASE_URL}/detector.onnx"),
+                &det_dest,
+                "audioseal_onnx",
+                "Meta AudioSeal Detector ONNX (~34 MB)",
+                1,
+                total_steps,
+                &mut on_progress,
+            )
+            .await?;
+            if sha != AUDIOSEAL_DETECTOR_SHA256 {
+                let _ = fs::remove_file(&det_dest);
+                return Err(ModelError::Missing(format!(
+                    "AudioSeal detector SHA-256 mismatch: expected {AUDIOSEAL_DETECTOR_SHA256}, got {sha}"
+                )));
+            }
+        }
+    }
+
+    Ok(inspect_model_pack(models_dir))
+}
+
+/// Phase 4 Optional Add-On: Download MIT HTDemucs v4 Vocals Specialist ONNX (~166 MB).
+pub async fn download_htdemucs_addon<F>(
+    models_dir: &Path,
+    mut on_progress: F,
+) -> Result<ModelPackStatus, ModelError>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    let client = reqwest::Client::builder()
+        .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
+        .build()?;
+    let dest = htdemucs_model_path(models_dir);
+    if !file_size_if_exists(&dest).0 {
+        download_file_atomic(
+            &client,
+            HTDEMUCS_VOCALS_URL,
+            &dest,
+            "htdemucs_vocals",
+            "HTDemucs v4 Vocals Specialist ONNX (~166 MB)",
+            0,
+            1,
+            &mut on_progress,
+        )
+        .await?;
+    }
+    Ok(inspect_model_pack(models_dir))
 }
 
 #[cfg(test)]

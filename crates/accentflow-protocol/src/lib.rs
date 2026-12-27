@@ -306,6 +306,8 @@ pub struct ModelPackStatus {
     pub vad_ready: bool,
     pub asr_ready: bool,
     pub tts_ready: bool,
+    pub audioseal_ready: bool,
+    pub htdemucs_ready: bool,
     pub all_phase2_ready: bool,
     pub all_phase3_ready: bool,
     pub total_installed_mb: f32,
@@ -404,6 +406,8 @@ pub struct StudioDubResult {
     pub total_duration_sec: f32,
     pub processing_time_sec: f32,
     pub overflow_count: usize,
+    pub music_preserved: bool,
+    pub watermark_applied: bool,
     pub segments: Vec<DubbedSegmentReport>,
 }
 

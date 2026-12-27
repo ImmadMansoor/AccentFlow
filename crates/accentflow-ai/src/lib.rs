@@ -1,4 +1,6 @@
+pub mod audioseal;
 pub mod dubbing;
+pub mod htdemucs;
 pub mod media;
 pub mod models;
 pub mod parakeet;
@@ -43,6 +45,10 @@ pub enum AiPipelineError {
     PocketTts(#[from] pocket_tts::PocketTtsError),
     #[error(transparent)]
     Dubbing(#[from] dubbing::DubbingError),
+    #[error(transparent)]
+    AudioSeal(#[from] audioseal::AudioSealError),
+    #[error(transparent)]
+    HtDemucs(#[from] htdemucs::HtDemucsError),
 }
 
 /// Phase 2: Strict sequential `drop()` Studio Transcription Pipeline.
@@ -154,9 +160,11 @@ where
     })
 }
 
-/// Phase 3: Studio Mode British / American Accent Dubbing Pipeline.
-/// Runs pure-Rust Text Normalizer -> Kyutai Pocket TTS INT8 (audited voice) ->
-/// 3-Stage Isochronous Timeline Aligner -> WAV/FLAC/MP3/Video Remux -> strict `drop()`.
+/// Phase 3 + 4: Studio Mode British / American Accent Dubbing Pipeline.
+/// Strict sequential `drop()` lifecycle:
+/// `[Optional HTDemucs -> drop]` -> `Pocket TTS -> drop` -> `3-Stage Timeline Aligner` ->
+/// `[Mix Music Bed]` -> `[Optional AudioSeal 16 kHz Residual Watermark -> drop]` -> `Export`.
+#[allow(clippy::too_many_arguments)]
 pub fn dub_studio_segments<F>(
     models_dir: &Path,
     segments: &[TranscriptSegment],
@@ -165,8 +173,10 @@ pub fn dub_studio_segments<F>(
     format: DubExportFormat,
     output_path: &Path,
     preview_wav_path: &Path,
-    original_video_path: Option<&Path>,
+    original_media_path: Option<&Path>,
     min_duration_sec: f32,
+    keep_music: bool,
+    watermark_enabled: bool,
     mut on_progress: F,
 ) -> Result<StudioDubResult, AiPipelineError>
 where
@@ -182,21 +192,46 @@ where
     let t0 = Instant::now();
     let env = ensure_ort_initialized(models_dir)?;
 
+    // Stage 0 (Opt-In): HTDemucs v4 Background Music Preservation -> strict drop() before TTS!
+    let mut accompaniment_48k: Option<Vec<f32>> = None;
+    let mut music_preserved = false;
+    if keep_music && status.htdemucs_ready {
+        if let Some(src_media) = original_media_path {
+            on_progress(DubProgressEvent {
+                stage: "separating_music".into(),
+                detail: "Isolating background music via HTDemucs v4 (MIT)...".into(),
+                percent: 5.0,
+            });
+            let bed = htdemucs::extract_accompaniment_48k(&env, models_dir, src_media, |c, n| {
+                let pct = 5.0 + ((c as f32 / n.max(1) as f32) * 18.0);
+                on_progress(DubProgressEvent {
+                    stage: "separating_music".into(),
+                    detail: format!("HTDemucs v4 vocal isolation chunk {c}/{n}..."),
+                    percent: pct,
+                });
+            })?;
+            accompaniment_48k = Some(bed);
+            music_preserved = true;
+        }
+    }
+
     on_progress(DubProgressEvent {
         stage: "loading_tts".into(),
         detail: format!(
             "Loading Kyutai Pocket TTS INT8 ({} — {}, {})...",
             voice_meta.id, voice_meta.accent, voice_meta.license
         ),
-        percent: 8.0,
+        percent: if music_preserved { 25.0 } else { 8.0 },
     });
 
     let mut tts = PocketTtsEngine::load(&env, models_dir)?;
     let mut raw_segs = Vec::with_capacity(segments.len());
     let total = segments.len().max(1);
+    let synth_start_pct = if music_preserved { 28.0 } else { 12.0 };
+    let synth_span = if music_preserved { 50.0 } else { 66.0 };
 
     for (idx, seg) in segments.iter().enumerate() {
-        let pct = 12.0 + ((idx as f32 / total as f32) * 68.0);
+        let pct = synth_start_pct + ((idx as f32 / total as f32) * synth_span);
         on_progress(DubProgressEvent {
             stage: "synthesizing".into(),
             detail: format!("Synthesizing segment {}/{} in {}...", idx + 1, total, voice_meta.accent),
@@ -219,21 +254,44 @@ where
     on_progress(DubProgressEvent {
         stage: "aligning".into(),
         detail: "Running 3-stage isochronous timeline aligner (<=1.25x bounded stretch)...".into(),
-        percent: 84.0,
+        percent: 82.0,
     });
-    let (timeline_48k, reports) = assemble_aligned_timeline_48k(&raw_segs, min_duration_sec)?;
+    let (mut timeline_48k, reports) = assemble_aligned_timeline_48k(&raw_segs, min_duration_sec)?;
+
+    // Mix isolated background music bed cleanly under narration (-1.5 dB bed headroom)
+    if let Some(bed) = accompaniment_48k {
+        let bed_gain = 0.84_f32;
+        if bed.len() > timeline_48k.len() {
+            timeline_48k.resize(bed.len(), 0.0);
+        }
+        for (i, &b) in bed.iter().enumerate() {
+            timeline_48k[i] = (timeline_48k[i] + b * bed_gain).clamp(-0.99, 0.99);
+        }
+    }
+
+    // Stage 4 (Optional): MIT Meta AudioSeal 16 kHz Residual Watermarking (preserves 8-24 kHz studio air!)
+    let mut watermark_applied = false;
+    if watermark_enabled && status.audioseal_ready {
+        on_progress(DubProgressEvent {
+            stage: "watermarking".into(),
+            detail: "Applying Meta AudioSeal 16 kHz residual watermark (preserving 48 kHz studio air)...".into(),
+            percent: 88.0,
+        });
+        timeline_48k = audioseal::apply_residual_watermark_48k(&env, models_dir, &timeline_48k)?;
+        watermark_applied = true;
+    }
 
     on_progress(DubProgressEvent {
         stage: "exporting".into(),
         detail: format!("Exporting dubbed output to {}...", output_path.display()),
-        percent: 93.0,
+        percent: 94.0,
     });
     export_dubbed_output(
         format,
         &timeline_48k,
         output_path,
         preview_wav_path,
-        original_video_path,
+        original_media_path,
     )?;
 
     let total_duration_sec = timeline_48k.len() as f32 / CANONICAL_SAMPLE_RATE as f32;
@@ -243,8 +301,12 @@ where
     on_progress(DubProgressEvent {
         stage: "done".into(),
         detail: format!(
-            "Dubbed {:.1}s audio in {:.1}s ({} overflow flags)",
-            total_duration_sec, processing_time_sec, overflow_count
+            "Dubbed {:.1}s audio in {:.1}s ({} overflows{}{})",
+            total_duration_sec,
+            processing_time_sec,
+            overflow_count,
+            if music_preserved { " • Music Preserved" } else { "" },
+            if watermark_applied { " • AudioSeal" } else { "" }
         ),
         percent: 100.0,
     });
@@ -257,6 +319,8 @@ where
         total_duration_sec,
         processing_time_sec,
         overflow_count,
+        music_preserved,
+        watermark_applied,
         segments: reports,
     })
 }

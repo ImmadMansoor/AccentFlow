@@ -3,7 +3,10 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use accentflow_ai::models::{default_models_dir, download_core_model_pack, inspect_model_pack};
+use accentflow_ai::models::{
+    default_models_dir, download_audioseal_addon, download_core_model_pack,
+    download_htdemucs_addon, inspect_model_pack,
+};
 use accentflow_ai::{
     dub_studio_segments, export_segments_to_srt, transcribe_media_file, LivePhraseEngine,
 };
@@ -258,6 +261,26 @@ async fn download_core_models(app: AppHandle) -> Result<ModelPackStatus, String>
 }
 
 #[tauri::command]
+async fn download_audioseal(app: AppHandle) -> Result<ModelPackStatus, String> {
+    let dir = default_models_dir();
+    download_audioseal_addon(&dir, false, move |ev| {
+        let _ = app.emit("model-download-progress", ev);
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_htdemucs(app: AppHandle) -> Result<ModelPackStatus, String> {
+    let dir = default_models_dir();
+    download_htdemucs_addon(&dir, move |ev| {
+        let _ = app.emit("model-download-progress", ev);
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn pick_media_file() -> Result<Option<String>, String> {
     let picked = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
@@ -334,6 +357,8 @@ async fn dub_and_export_studio(
     format: DubExportFormat,
     original_media_path: Option<String>,
     min_duration_sec: f32,
+    keep_music: bool,
+    watermark_enabled: bool,
 ) -> Result<Option<StudioDubResult>, String> {
     let (default_name, filter_name, filter_ext) = match format {
         DubExportFormat::Wav => ("accentflow-dubbed.wav", "WAV Studio Audio", "wav"),
@@ -375,6 +400,8 @@ async fn dub_and_export_studio(
             &preview_wav,
             orig_vid.as_deref(),
             min_duration_sec,
+            keep_music,
+            watermark_enabled,
             |ev| {
                 let _ = app.emit("dub-progress", ev);
             },
@@ -530,6 +557,8 @@ pub fn run() {
             quit_all,
             get_model_status,
             download_core_models,
+            download_audioseal,
+            download_htdemucs,
             pick_media_file,
             transcribe_studio_media,
             export_transcript_srt,

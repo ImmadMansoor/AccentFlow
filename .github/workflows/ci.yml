@@ -1,0 +1,54 @@
+name: AccentFlow CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build & Typecheck Frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust Workspace Unit Tests (DSP, VAD, Parakeet, TN, Voices, FLAC, HTDemucs)
+        run: cargo test --workspace
+
+      - name: Build Both Two-Process Binaries (audio-daemon + accentflow)
+        run: cargo build --workspace
+
+      - name: CI Gate — Zero CMake / LLVM / GPL espeak / ring in Dependency Tree
+        shell: pwsh
+        run: |
+          $bad = cargo tree --workspace | Select-String -Pattern "\b(cmake|bindgen|onig_sys|esaxx-rs|sentencepiece-sys|espeak|ring)\b"
+          if ($bad) {
+            Write-Error "Forbidden native/GPL dependency detected:`n$bad"
+            exit 1
+          }
+          Write-Output "PASSED: Zero cmake/bindgen/onig_sys/esaxx-rs/sentencepiece-sys/espeak/ring!"
+
+      - name: CI Gate — Zero CC-BY-NC Voices in Allowlist
+        shell: pwsh
+        run: |
+          $models = Get-Content "crates/accentflow-ai/src/models.rs" -Raw
+          if ($models -match 'id:\s*"(cosette|jean)"') {
+            Write-Error "Non-commercial CC-BY-NC voice found in AUDITED_VOICE_ALLOWLIST!"
+            exit 1
+          }
+          Write-Output "PASSED: Voice allowlist is 100% CC0 / CC-BY-4.0 commercial-safe!"

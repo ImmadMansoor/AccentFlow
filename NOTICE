@@ -3,21 +3,32 @@ AccentFlow — Third-Party Notices & License Attributions
 
 Core AccentFlow source code is dual-licensed under MIT OR Apache-2.0.
 
-Third-Party Rust Crates & Audio Components:
+Third-Party Rust Crates:
 - nnnoiseless (BSD-3-Clause): Pure-Rust port of Xiph's RNNoise neural denoiser.
 - wasapi (MIT): Windows Core Audio / WASAPI COM bindings.
 - rubato (MIT OR Apache-2.0): Pure-Rust synchronous & asynchronous audio resampling.
 - ringbuf (MIT OR Apache-2.0): Lock-free SPSC ring buffer.
 - hound (Apache-2.0): Pure-Rust WAV encoder/decoder.
-- tray-icon (MIT OR Apache-2.0): Native OS system tray integration.
-- Tauri v2 (MIT OR Apache-2.0): Desktop shell framework.
+- flacenc (Apache-2.0): Pure-Rust lossless FLAC encoder.
+- symphonia (MPL-2.0): Pure-Rust media demuxing and audio decoding.
+- sentencepiece-rust (Apache-2.0): Pure-Rust SentencePiece Unigram/BPE inference.
+- timestretch (MIT): Pure-Rust pitch-preserving audio time-stretching.
+- safetensors (Apache-2.0): Safe zero-copy tensor deserialization.
+- ort (MIT OR Apache-2.0): Rust bindings for Microsoft ONNX Runtime (`load-dynamic`).
+- tray-icon (MIT OR Apache-2.0) & Tauri v2 (MIT OR Apache-2.0).
+
+On-Demand Local AI Models (Downloaded by user, NOT compiled into binary):
+- ONNX Runtime CPU DLL (MIT, Microsoft)
+- Silero VAD v5 (MIT, snakers4/silero-vad)
+- NVIDIA Parakeet-TDT 0.6B v2 INT8 ONNX (CC-BY-4.0, NVIDIA / istupakov export)
+- Kyutai Pocket TTS without-voice-cloning INT8 ONNX (MIT code / CC-BY-4.0 weights, Kyutai / KevinAHM export; cloning encoder `mimi_encoder` excluded)
+- Audited Voice Embeddings from kyutai/pocket-tts-without-voice-cloning:
+  - CC0 (Public Domain): stuart_bell, peter_yearsley, bill_boerst, marius, caro_davy
+  - CC-BY-4.0 (Attribution): alba, eve, jane (VCTK / Alba MacKenna)
+  - All CC-BY-NC voices (e.g., cosette/Expresso, jean/EARS) are strictly excluded.
+- Meta AudioSeal ONNX (MIT code & weights, Meta Platforms / eigami export) — opt-in provenance watermarker
+- Meta HTDemucs v4 Vocals Specialist ONNX (MIT code & weights, Meta Platforms / StemSplitio export) — opt-in music preservation
 
 External Optional User-Installed Tools (NOT bundled):
-- VB-Cable (VB-Audio, proprietary donationware): Discovered solely via standard Windows audio device enumeration if installed by the user.
+- VB-Cable (VB-Audio, proprietary donationware): Discovered solely via standard OS audio enumeration.
 - FFmpeg (LGPL): Invoked out-of-process only for MP4/MKV/MP3 remuxing in Studio Mode.
-
-Planned Phase 2/3 AI Models (On-demand user download, NOT compiled into binary):
-- Silero VAD (MIT)
-- NVIDIA Parakeet-TDT 0.6B v2 (CC-BY-4.0)
-- Kyutai Pocket TTS without-voice-cloning (MIT code / CC-BY-4.0 weights) + audited CC0 / CC-BY-4.0 voices only (all CC-BY-NC voices explicitly excluded)
-- Meta AudioSeal (MIT) & Meta HTDemucs v4 (MIT, opt-in)

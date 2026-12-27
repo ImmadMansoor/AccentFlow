@@ -260,6 +260,8 @@ export interface ModelPackStatus {
   vad_ready: boolean;
   asr_ready: boolean;
   tts_ready: boolean;
+  audioseal_ready: boolean;
+  htdemucs_ready: boolean;
   all_phase2_ready: boolean;
   all_phase3_ready: boolean;
   total_installed_mb: number;
@@ -343,6 +345,8 @@ export interface StudioDubResult {
   total_duration_sec: number;
   processing_time_sec: number;
   overflow_count: number;
+  music_preserved: boolean;
+  watermark_applied: boolean;
   segments: DubbedSegmentReport[];
 }
 

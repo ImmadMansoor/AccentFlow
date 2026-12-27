@@ -48,6 +48,8 @@ export const daemonApi = {
   // Phase 2 Studio AI commands
   getModelStatus: () => invoke<ModelPackStatus>("get_model_status"),
   downloadCoreModels: () => invoke<ModelPackStatus>("download_core_models"),
+  downloadAudioSeal: () => invoke<ModelPackStatus>("download_audioseal"),
+  downloadHtDemucs: () => invoke<ModelPackStatus>("download_htdemucs"),
   pickMediaFile: () => invoke<string | null>("pick_media_file"),
   transcribeStudioMedia: (mediaPath: string, glossaryTerms: string[]) =>
     invoke<StudioTranscript>("transcribe_studio_media", {
@@ -69,7 +71,9 @@ export const daemonApi = {
     glossary: [string, string][],
     format: DubExportFormat,
     originalMediaPath: string | null,
-    minDurationSec: number
+    minDurationSec: number,
+    keepMusic: boolean,
+    watermarkEnabled: boolean
   ) =>
     invoke<StudioDubResult | null>("dub_and_export_studio", {
       segments,
@@ -78,6 +82,8 @@ export const daemonApi = {
       format,
       originalMediaPath,
       minDurationSec,
+      keepMusic,
+      watermarkEnabled,
     }),
   onDubProgress: (cb: (ev: DubProgressEvent) => void): Promise<UnlistenFn> =>
     listen<DubProgressEvent>("dub-progress", (e) => cb(e.payload)),
