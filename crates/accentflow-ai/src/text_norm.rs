@@ -6,13 +6,9 @@ use std::collections::HashMap;
 pub fn normalize_for_tts(input: &str, glossary_overrides: &[(String, String)]) -> String {
     let mut text = sanitize_punctuation(input);
 
-    // 1. Apply user-defined glossary overrides first (case-insensitive whole-word match)
-    for (from, to) in glossary_overrides {
-        if from.trim().is_empty() || to.trim().is_empty() {
-            continue;
-        }
-        text = replace_word_case_insensitive(&text, from.trim(), to.trim());
-    }
+    // 1. Apply user-defined glossary overrides first in a single longest-match-first pass
+    // (prevents cascading replacements and handles symbols like C++, C#, .NET cleanly).
+    text = apply_glossary_single_pass(&text, glossary_overrides);
 
     // 2. Normalize token-by-token (currencies, percentages, decimals, years, integers, acronyms)
     let acronyms = default_acronyms();
@@ -77,34 +73,49 @@ fn sanitize_punctuation(s: &str) -> String {
         .replace(['\n', '\r', '\t'], " ")
 }
 
-fn replace_word_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let needle_lower: Vec<char> = needle.to_lowercase().chars().collect();
-    let n_len = needle_lower.len();
-    if n_len == 0 {
+fn apply_glossary_single_pass(text: &str, glossary_overrides: &[(String, String)]) -> String {
+    let mut entries: Vec<(Vec<char>, &str)> = glossary_overrides
+        .iter()
+        .filter_map(|(from, to)| {
+            let f = from.trim();
+            let t = to.trim();
+            if f.is_empty() || t.is_empty() {
+                None
+            } else {
+                Some((f.to_lowercase().chars().collect::<Vec<char>>(), t))
+            }
+        })
+        .collect();
+
+    if entries.is_empty() {
         return text.to_string();
     }
+
+    // Longest match first so e.g. "C++" wins over "C" and overlapping keys are deterministic.
+    entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let chars: Vec<char> = text.chars().collect();
+    let lower_chars: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut out = String::with_capacity(text.len());
 
     let mut i = 0;
     while i < chars.len() {
         let mut matched = false;
-        if i + n_len <= chars.len() {
+        for (needle, replacement) in &entries {
+            let n_len = needle.len();
+            if i + n_len > chars.len() {
+                continue;
+            }
             let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
             let next_ok = i + n_len == chars.len() || !chars[i + n_len].is_alphanumeric();
-            if prev_ok && next_ok {
-                let mut all_eq = true;
-                for k in 0..n_len {
-                    if chars[i + k].to_lowercase().next() != Some(needle_lower[k]) {
-                        all_eq = false;
-                        break;
-                    }
-                }
-                if all_eq {
-                    out.push_str(replacement);
-                    i += n_len;
-                    matched = true;
-                }
+            if prev_ok && next_ok && lower_chars[i..i + n_len] == needle[..] {
+                out.push_str(replacement);
+                i += n_len;
+                matched = true;
+                break;
             }
         }
         if !matched {
@@ -161,17 +172,18 @@ fn default_acronyms() -> HashMap<&'static str, &'static str> {
 }
 
 fn expand_currency(core: &str) -> Option<String> {
-    let (unit_sing, unit_plur, rest) = if let Some(r) = core.strip_prefix('$') {
-        ("dollar", "dollars", r)
-    } else if let Some(r) = core.strip_prefix('£') {
-        ("pound", "pounds", r)
-    } else if let Some(r) = core.strip_prefix('€') {
-        ("euro", "euros", r)
-    } else if let Some(r) = core.strip_prefix('₹') {
-        ("rupee", "rupees", r)
-    } else {
-        return None;
-    };
+    let (major_sing, major_plur, minor_sing, minor_plur, rest) =
+        if let Some(r) = core.strip_prefix('$') {
+            ("dollar", "dollars", "cent", "cents", r)
+        } else if let Some(r) = core.strip_prefix('£') {
+            ("pound", "pounds", "penny", "pence", r)
+        } else if let Some(r) = core.strip_prefix('€') {
+            ("euro", "euros", "cent", "cents", r)
+        } else if let Some(r) = core.strip_prefix('₹') {
+            ("rupee", "rupees", "paisa", "paise", r)
+        } else {
+            return None;
+        };
 
     let clean = rest.replace(',', "");
     if clean.is_empty() {
@@ -179,23 +191,42 @@ fn expand_currency(core: &str) -> Option<String> {
     }
 
     if let Some((whole, frac)) = clean.split_once('.') {
-        let w = whole.parse::<u64>().ok()?;
-        let f = frac.parse::<u64>().ok()?;
-        let unit = if w == 1 { unit_sing } else { unit_plur };
-        if f == 0 {
-            return Some(format!("{} {}", number_to_words(w), unit));
+        if whole.is_empty() || frac.is_empty() || !frac.chars().all(|c| c.is_ascii_digit()) {
+            return None;
         }
+        let w = whole.parse::<u64>().ok()?;
+        let major = if w == 1 { major_sing } else { major_plur };
+        if frac.len() > 2 {
+            // Preserve >2 decimal precision (e.g. $1.125) without guessing minor units
+            let digits = frac
+                .chars()
+                .map(digit_word)
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Some(format!("{} point {} {}", number_to_words(w), digits, major_plur));
+        }
+        // Right-pad a single fractional digit so "$1.5" == "$1.50" (50 cents, never 5 cents)
+        let f_val = if frac.len() == 1 {
+            frac.parse::<u64>().ok()? * 10
+        } else {
+            frac.parse::<u64>().ok()?
+        };
+        if f_val == 0 {
+            return Some(format!("{} {}", number_to_words(w), major));
+        }
+        let minor = if f_val == 1 { minor_sing } else { minor_plur };
         return Some(format!(
-            "{} {} and {} cents",
+            "{} {} and {} {}",
             number_to_words(w),
-            unit,
-            number_to_words(f)
+            major,
+            number_to_words(f_val),
+            minor
         ));
     }
 
     let n = clean.parse::<u64>().ok()?;
-    let unit = if n == 1 { unit_sing } else { unit_plur };
-    Some(format!("{} {}", number_to_words(n), unit))
+    let major = if n == 1 { major_sing } else { major_plur };
+    Some(format!("{} {}", number_to_words(n), major))
 }
 
 fn expand_percent(core: &str) -> Option<String> {
@@ -261,15 +292,26 @@ fn expand_integer_or_year(core: &str) -> Option<String> {
     if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
+    // Leading-zero identifiers/codes (e.g. "0042", "007") must be spoken digit-by-digit
+    if !core.contains(',') && clean.len() > 1 && clean.starts_with('0') {
+        let digits = clean
+            .chars()
+            .map(digit_word)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(digits);
+    }
     let n = clean.parse::<u64>().ok()?;
     // Natural spoken years (1900–2099) without commas
     if !core.contains(',') && (1900..=2099).contains(&n) {
         let hi = n / 100;
         let lo = n % 100;
-        if lo == 0 {
-            return Some(format!("{} hundred", number_to_words(hi)));
+        if n == 2000 {
+            return Some("two thousand".to_string());
         } else if hi == 20 && lo < 10 {
             return Some(format!("two thousand {}", number_to_words(lo)));
+        } else if lo == 0 {
+            return Some(format!("{} hundred", number_to_words(hi)));
         } else if lo < 10 {
             return Some(format!("{} oh {}", number_to_words(hi), number_to_words(lo)));
         } else {
@@ -393,5 +435,70 @@ mod tests {
         let glossary = vec![("lakh".to_string(), "hundred thousand".to_string())];
         let out = normalize_for_tts("we reached 2 lakh users", &glossary);
         assert_eq!(out, "We reached two hundred thousand users.");
+    }
+
+    #[test]
+    fn currency_equivalence_minor_units_year_2000_and_leading_zeros() {
+        assert_eq!(
+            normalize_for_tts("Pay $1.5", &[]),
+            normalize_for_tts("Pay $1.50", &[])
+        );
+        assert_eq!(
+            normalize_for_tts("Pay $1.5", &[]),
+            "Pay one dollar and fifty cents."
+        );
+        assert_eq!(
+            normalize_for_tts("Pay $1.01", &[]),
+            "Pay one dollar and one cent."
+        );
+        assert_eq!(
+            normalize_for_tts("Pay ₹2.05", &[]),
+            "Pay two rupees and five paise."
+        );
+        assert_eq!(
+            normalize_for_tts("Pay ₹1.01", &[]),
+            "Pay one rupee and one paisa."
+        );
+        assert_eq!(
+            normalize_for_tts("Pay £3.20", &[]),
+            "Pay three pounds and twenty pence."
+        );
+        assert_eq!(
+            normalize_for_tts("Pay £1.01", &[]),
+            "Pay one pound and one penny."
+        );
+        assert_eq!(
+            normalize_for_tts("Rate $1.125", &[]),
+            "Rate one point one two five dollars."
+        );
+        assert_eq!(
+            normalize_for_tts("Code 0042", &[]),
+            "Code zero zero four two."
+        );
+        assert_eq!(
+            normalize_for_tts("Room 2000", &[]),
+            "Room two thousand."
+        );
+        assert_eq!(
+            normalize_for_tts("Do not deploy 2.15", &[]),
+            "Do not deploy two point one five."
+        );
+    }
+
+    #[test]
+    fn glossary_handles_symbols_overlapping_keys_and_no_cascading() {
+        let glossary = vec![
+            ("C".to_string(), "C language".to_string()),
+            ("C++".to_string(), "C plus plus".to_string()),
+            ("C#".to_string(), "C sharp".to_string()),
+            (".NET".to_string(), "dot net".to_string()),
+            ("SQL".to_string(), "sequel".to_string()),
+            ("sequel".to_string(), "SHOULD_NOT_CASCADE".to_string()),
+        ];
+        let out = normalize_for_tts("Use C++, C#, .NET, C, and SQL today", &glossary);
+        assert_eq!(
+            out,
+            "Use C plus plus, C sharp, dot net, C language, and sequel today."
+        );
     }
 }

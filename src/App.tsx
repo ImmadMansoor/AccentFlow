@@ -31,6 +31,10 @@ const EMPTY_TELEMETRY: LiveTelemetry = {
   render_sample_rate: 48000,
   input_resampler_active: false,
   virtual_routing_enabled: false,
+  output_mode: "muted",
+  output_generation: 0,
+  converted_playback_active: false,
+  last_playback_error: null,
   input_rms_db: -96,
   output_rms_db: -96,
   output_peak_db: -96,
@@ -45,7 +49,12 @@ const EMPTY_TELEMETRY: LiveTelemetry = {
   wasapi_render_latency_ms: 0,
   is_recording: false,
   recording_seconds: 0,
+  recording_dropped_frames: 0,
+  recording_error: null,
   last_recording_path: null,
+  phrase_capturing: false,
+  phrase_capture_seconds: 0,
+  phrase_capture_capped: false,
   mic_test_phase: "idle",
   mic_test_progress: 0,
   waveform: new Array(64).fill(0),
@@ -166,6 +175,38 @@ export const App: React.FC = () => {
       setTelemetry(tel);
     } catch (err) {
       setTelemetry((prev) => ({ ...prev, last_error: String(err) }));
+    }
+  };
+
+  const handleSetOutputMode = async (
+    mode: "muted" | "enhanced" | "converted",
+    outputIdOverride?: string | null
+  ) => {
+    if (!isTauriRuntime()) return;
+    const targetOut =
+      outputIdOverride !== undefined
+        ? outputIdOverride
+        : selectedOutputId || telemetry.active_output_id || null;
+    try {
+      const tel = await daemonApi.setOutputMode(mode, targetOut);
+      setTelemetry(tel);
+      setVirtualRouting(tel.output_mode === "enhanced");
+    } catch (err) {
+      setTelemetry((prev) => ({
+        ...prev,
+        last_playback_error: String(err),
+      }));
+      throw err;
+    }
+  };
+
+  const handleCancelConvertedPlayback = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const tel = await daemonApi.cancelConvertedPlayback();
+      setTelemetry(tel);
+    } catch (err) {
+      setTelemetry((prev) => ({ ...prev, last_playback_error: String(err) }));
     }
   };
 
@@ -327,7 +368,14 @@ export const App: React.FC = () => {
             />
           )}
 
-          {tab === "live_phrase" && <LivePhraseView />}
+          {tab === "live_phrase" && (
+            <LivePhraseView
+              telemetry={telemetry}
+              selectedOutputId={selectedOutputId}
+              onSetOutputMode={handleSetOutputMode}
+              onCancelPlayback={handleCancelConvertedPlayback}
+            />
+          )}
 
           {tab === "studio" && (
             <StudioWorkbenchView lastRecordingPath={telemetry.last_recording_path} />

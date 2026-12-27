@@ -153,6 +153,23 @@ pub enum MicTestPhase {
     Ready,
 }
 
+/// Exclusive owner of the Virtual Microphone cable output.
+/// Enforces at the daemon level that Enhanced mic audio and Converted TTS audio
+/// can NEVER play simultaneously into the same call endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    Muted,
+    Enhanced,
+    Converted,
+}
+
+impl Default for OutputMode {
+    fn default() -> Self {
+        Self::Muted
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveTelemetry {
     pub status: EngineStatus,
@@ -163,6 +180,14 @@ pub struct LiveTelemetry {
     pub render_sample_rate: u32,
     pub input_resampler_active: bool,
     pub virtual_routing_enabled: bool,
+    #[serde(default)]
+    pub output_mode: OutputMode,
+    #[serde(default)]
+    pub output_generation: u64,
+    #[serde(default)]
+    pub converted_playback_active: bool,
+    #[serde(default)]
+    pub last_playback_error: Option<String>,
     pub input_rms_db: f32,
     pub output_rms_db: f32,
     pub output_peak_db: f32,
@@ -177,7 +202,17 @@ pub struct LiveTelemetry {
     pub wasapi_render_latency_ms: f32,
     pub is_recording: bool,
     pub recording_seconds: f32,
+    #[serde(default)]
+    pub recording_dropped_frames: u64,
+    #[serde(default)]
+    pub recording_error: Option<String>,
     pub last_recording_path: Option<String>,
+    #[serde(default)]
+    pub phrase_capturing: bool,
+    #[serde(default)]
+    pub phrase_capture_seconds: f32,
+    #[serde(default)]
+    pub phrase_capture_capped: bool,
     pub mic_test_phase: MicTestPhase,
     pub mic_test_progress: f32,
     pub waveform: Vec<f32>,
@@ -195,6 +230,10 @@ impl Default for LiveTelemetry {
             render_sample_rate: CANONICAL_SAMPLE_RATE,
             input_resampler_active: false,
             virtual_routing_enabled: false,
+            output_mode: OutputMode::Muted,
+            output_generation: 0,
+            converted_playback_active: false,
+            last_playback_error: None,
             input_rms_db: -96.0,
             output_rms_db: -96.0,
             output_peak_db: -96.0,
@@ -209,7 +248,12 @@ impl Default for LiveTelemetry {
             wasapi_render_latency_ms: 0.0,
             is_recording: false,
             recording_seconds: 0.0,
+            recording_dropped_frames: 0,
+            recording_error: None,
             last_recording_path: None,
+            phrase_capturing: false,
+            phrase_capture_seconds: 0.0,
+            phrase_capture_capped: false,
             mic_test_phase: MicTestPhase::Idle,
             mic_test_progress: 0.0,
             waveform: vec![0.0; 64],
@@ -258,12 +302,22 @@ pub enum DaemonCommand {
     ReplayMicTest {
         playback_device_id: Option<String>,
     },
+    /// Atomically switch the exclusive Virtual Mic output owner (`Muted`, `Enhanced`, or `Converted`),
+    /// incrementing output generation and flushing stale audio immediately.
+    SetOutputMode {
+        mode: OutputMode,
+        output_id: Option<String>,
+    },
+    /// Immediately cancel pending/playing converted speech, increment generation, and flush output FIFO.
+    CancelConvertedPlayback,
     /// Phase 3 Live Phrase Mode (1-2s): start capturing clean denoised broadcast speech
     StartPhraseCapture,
-    /// Phase 3 Live Phrase Mode: stop capture and write a 16 kHz mono WAV ready for ASR
+    /// Phase 3 Live Phrase Mode: stop capture and write a 48 kHz mono WAV ready for ASR
     StopPhraseCapture {
         output_path: String,
     },
+    /// Discard an in-progress phrase capture without writing or transmitting.
+    CancelPhraseCapture,
     /// Phase 3 Live Phrase Mode: inject synthesized 24 kHz British/US audio into Virtual Mic &/or speakers
     InjectAudioFile {
         wav_path: String,
@@ -377,6 +431,21 @@ pub enum DubExportFormat {
     VideoRemux,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoOverrunPolicy {
+    /// Fail before remux if rendered audio exceeds the video stream end by even 1 sample.
+    Reject,
+    /// Explicitly freeze-extend the final video frame so speech is never truncated.
+    ExtendFreezeFrame,
+}
+
+impl Default for VideoOverrunPolicy {
+    fn default() -> Self {
+        Self::Reject
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DubProgressEvent {
     pub stage: String, // "loading_tts" | "synthesizing" | "aligning" | "exporting" | "done"
@@ -393,6 +462,10 @@ pub struct DubbedSegmentReport {
     pub actual_end_sec: f32,
     pub raw_tts_sec: f32,
     pub stretch_ratio: f32,
+    #[serde(default)]
+    pub start_slip_ms: f32,
+    #[serde(default)]
+    pub end_overrun_ms: f32,
     pub overflow_conflict: bool,
     pub normalized_text: String,
 }
@@ -408,7 +481,13 @@ pub struct StudioDubResult {
     pub overflow_count: usize,
     pub music_preserved: bool,
     pub watermark_applied: bool,
+    #[serde(default = "default_mono_channels")]
+    pub output_channels: u16,
     pub segments: Vec<DubbedSegmentReport>,
+}
+
+fn default_mono_channels() -> u16 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,4 +500,6 @@ pub struct LivePhraseResult {
     pub total_ms: u64,
     pub audio_duration_sec: f32,
     pub wav_path: String,
+    #[serde(default)]
+    pub playback_error: Option<String>,
 }

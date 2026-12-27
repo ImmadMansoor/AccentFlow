@@ -5,6 +5,7 @@ pub mod media;
 pub mod models;
 pub mod parakeet;
 pub mod pocket_tts;
+pub mod resample;
 pub mod runtime;
 pub mod text_norm;
 pub mod vad;
@@ -15,14 +16,15 @@ use std::time::Instant;
 
 use accentflow_protocol::{
     DubExportFormat, DubProgressEvent, LivePhraseResult, StudioDubResult, StudioTranscript,
-    TranscriptSegment, TranscriptionProgressEvent, CANONICAL_SAMPLE_RATE,
+    TranscriptSegment, TranscriptionProgressEvent, VideoOverrunPolicy, CANONICAL_SAMPLE_RATE,
 };
 use thiserror::Error;
 
 use crate::dubbing::{
-    assemble_aligned_timeline_48k, export_dubbed_output, write_wav_file, RawSynthesizedSegment,
+    assemble_aligned_timeline_48k_with_video_end, export_dubbed_output,
+    mix_narration_and_bed_peak_safe, write_wav_file, RawSynthesizedSegment,
 };
-use crate::media::load_media_as_16k_mono;
+use crate::media::{load_media_as_16k_mono, probe_video_stream_timing};
 use crate::models::{inspect_model_pack, lookup_audited_voice, parakeet_dir, silero_vad_path};
 use crate::parakeet::{default_watchwords, ParakeetTdtEngine};
 use crate::pocket_tts::{PocketTtsEngine, POCKET_TTS_SAMPLE_RATE};
@@ -33,6 +35,8 @@ use crate::vad::segment_speech_chunks;
 pub enum AiPipelineError {
     #[error("Required models not downloaded yet. Click '1-Click Download Core Pack' first.")]
     ModelsNotReady,
+    #[error("Optional feature '{feature}' was selected, but its model pack ({pack_hint}) is not installed. Download the pack or uncheck '{feature}' before exporting.")]
+    OptionalPackMissing { feature: String, pack_hint: String },
     #[error(transparent)]
     Runtime(#[from] runtime::RuntimeError),
     #[error(transparent)]
@@ -164,6 +168,32 @@ where
 /// Strict sequential `drop()` lifecycle:
 /// `[Optional HTDemucs -> drop]` -> `Pocket TTS -> drop` -> `3-Stage Timeline Aligner` ->
 /// `[Mix Music Bed]` -> `[Optional AudioSeal 16 kHz Residual Watermark -> drop]` -> `Export`.
+/// Validates requested Studio optional packs before synthesis so checked features
+/// NEVER silently skip when their add-on models are absent.
+pub fn validate_requested_packs(
+    models_dir: &Path,
+    keep_music: bool,
+    watermark_enabled: bool,
+) -> Result<accentflow_protocol::ModelPackStatus, AiPipelineError> {
+    let status = inspect_model_pack(models_dir);
+    if !status.tts_ready || !status.runtime_ready {
+        return Err(AiPipelineError::ModelsNotReady);
+    }
+    if keep_music && !status.htdemucs_ready {
+        return Err(AiPipelineError::OptionalPackMissing {
+            feature: "Keep Background Music".into(),
+            pack_hint: "HTDemucs v4 Add-On (~166 MB)".into(),
+        });
+    }
+    if watermark_enabled && !status.audioseal_ready {
+        return Err(AiPipelineError::OptionalPackMissing {
+            feature: "AudioSeal Watermark".into(),
+            pack_hint: "Meta AudioSeal Add-On (~57 MB)".into(),
+        });
+    }
+    Ok(status)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn dub_studio_segments<F>(
     models_dir: &Path,
@@ -177,17 +207,28 @@ pub fn dub_studio_segments<F>(
     min_duration_sec: f32,
     keep_music: bool,
     watermark_enabled: bool,
+    video_overrun_policy: VideoOverrunPolicy,
     mut on_progress: F,
 ) -> Result<StudioDubResult, AiPipelineError>
 where
     F: FnMut(DubProgressEvent),
 {
-    let status = inspect_model_pack(models_dir);
-    if !status.tts_ready || !status.runtime_ready {
-        return Err(AiPipelineError::ModelsNotReady);
-    }
+    let _status = validate_requested_packs(models_dir, keep_music, watermark_enabled)?;
     let voice_meta = lookup_audited_voice(voice_id)
         .ok_or_else(|| pocket_tts::PocketTtsError::VoiceNotAllowed(voice_id.to_string()))?;
+
+    // For video remux, probe exact video stream end BEFORE running expensive TTS synthesis
+    let hard_video_end_samples = if format == DubExportFormat::VideoRemux {
+        let video = original_media_path.ok_or_else(|| {
+            dubbing::DubbingError::Ffmpeg(
+                "Original video source path required for Video Remux".into(),
+            )
+        })?;
+        let timing = probe_video_stream_timing(video)?;
+        Some(timing.end_samples_48k)
+    } else {
+        None
+    };
 
     let t0 = Instant::now();
     let env = ensure_ort_initialized(models_dir)?;
@@ -195,24 +236,28 @@ where
     // Stage 0 (Opt-In): HTDemucs v4 Background Music Preservation -> strict drop() before TTS!
     let mut accompaniment_48k: Option<Vec<f32>> = None;
     let mut music_preserved = false;
-    if keep_music && status.htdemucs_ready {
-        if let Some(src_media) = original_media_path {
+    if keep_music {
+        let src_media = original_media_path.ok_or_else(|| {
+            AiPipelineError::OptionalPackMissing {
+                feature: "Keep Background Music".into(),
+                pack_hint: "Original source audio/video file required".into(),
+            }
+        })?;
+        on_progress(DubProgressEvent {
+            stage: "separating_music".into(),
+            detail: "Isolating background music via HTDemucs v4 (MIT, mono bed)...".into(),
+            percent: 5.0,
+        });
+        let bed = htdemucs::extract_accompaniment_48k(&env, models_dir, src_media, |c, n| {
+            let pct = 5.0 + ((c as f32 / n.max(1) as f32) * 18.0);
             on_progress(DubProgressEvent {
                 stage: "separating_music".into(),
-                detail: "Isolating background music via HTDemucs v4 (MIT)...".into(),
-                percent: 5.0,
+                detail: format!("HTDemucs v4 vocal isolation chunk {c}/{n}..."),
+                percent: pct,
             });
-            let bed = htdemucs::extract_accompaniment_48k(&env, models_dir, src_media, |c, n| {
-                let pct = 5.0 + ((c as f32 / n.max(1) as f32) * 18.0);
-                on_progress(DubProgressEvent {
-                    stage: "separating_music".into(),
-                    detail: format!("HTDemucs v4 vocal isolation chunk {c}/{n}..."),
-                    percent: pct,
-                });
-            })?;
-            accompaniment_48k = Some(bed);
-            music_preserved = true;
-        }
+        })?;
+        accompaniment_48k = Some(bed);
+        music_preserved = true;
     }
 
     on_progress(DubProgressEvent {
@@ -256,22 +301,20 @@ where
         detail: "Running 3-stage isochronous timeline aligner (<=1.25x bounded stretch)...".into(),
         percent: 82.0,
     });
-    let (mut timeline_48k, reports) = assemble_aligned_timeline_48k(&raw_segs, min_duration_sec)?;
+    let (mut timeline_48k, reports) = assemble_aligned_timeline_48k_with_video_end(
+        &raw_segs,
+        min_duration_sec,
+        hard_video_end_samples,
+    )?;
 
-    // Mix isolated background music bed cleanly under narration (-1.5 dB bed headroom)
+    // Mix isolated background music bed cleanly in float without flat-topped clipping (-1.5 dB bed headroom)
     if let Some(bed) = accompaniment_48k {
-        let bed_gain = 0.84_f32;
-        if bed.len() > timeline_48k.len() {
-            timeline_48k.resize(bed.len(), 0.0);
-        }
-        for (i, &b) in bed.iter().enumerate() {
-            timeline_48k[i] = (timeline_48k[i] + b * bed_gain).clamp(-0.99, 0.99);
-        }
+        mix_narration_and_bed_peak_safe(&mut timeline_48k, &bed, 0.84_f32);
     }
 
     // Stage 4 (Optional): MIT Meta AudioSeal 16 kHz Residual Watermarking (preserves 8-24 kHz studio air!)
     let mut watermark_applied = false;
-    if watermark_enabled && status.audioseal_ready {
+    if watermark_enabled {
         on_progress(DubProgressEvent {
             stage: "watermarking".into(),
             detail: "Applying Meta AudioSeal 16 kHz residual watermark (preserving 48 kHz studio air)...".into(),
@@ -292,6 +335,8 @@ where
         output_path,
         preview_wav_path,
         original_media_path,
+        &reports,
+        video_overrun_policy,
     )?;
 
     let total_duration_sec = timeline_48k.len() as f32 / CANONICAL_SAMPLE_RATE as f32;
@@ -301,11 +346,11 @@ where
     on_progress(DubProgressEvent {
         stage: "done".into(),
         detail: format!(
-            "Dubbed {:.1}s audio in {:.1}s ({} overflows{}{})",
+            "Dubbed {:.1}s mono audio in {:.1}s ({} conflicts{}{})",
             total_duration_sec,
             processing_time_sec,
             overflow_count,
-            if music_preserved { " • Music Preserved" } else { "" },
+            if music_preserved { " • Music Preserved (Mono)" } else { "" },
             if watermark_applied { " • AudioSeal" } else { "" }
         ),
         percent: 100.0,
@@ -321,6 +366,7 @@ where
         overflow_count,
         music_preserved,
         watermark_applied,
+        output_channels: 1,
         segments: reports,
     })
 }
@@ -381,6 +427,7 @@ impl LivePhraseEngine {
                 total_ms: t_total.elapsed().as_millis() as u64,
                 audio_duration_sec: 0.0,
                 wav_path: out_wav_path.to_string_lossy().to_string(),
+                playback_error: None,
             });
         }
 
@@ -400,6 +447,7 @@ impl LivePhraseEngine {
             total_ms: t_total.elapsed().as_millis() as u64,
             audio_duration_sec,
             wav_path: out_wav_path.to_string_lossy().to_string(),
+            playback_error: None,
         })
     }
 }
@@ -438,5 +486,53 @@ mod tests {
         assert_eq!(format_srt_ts(0.0), "00:00:00,000");
         assert_eq!(format_srt_ts(65.432), "00:01:05,432");
         assert_eq!(format_srt_ts(3661.005), "01:01:01,005");
+    }
+
+    #[test]
+    fn missing_optional_watermark_or_music_pack_fails_fast_instead_of_silent_skip() {
+        let tmp = std::env::temp_dir().join(format!("accentflow-empty-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // Populate minimal fake core runtime + TTS files so tts_ready & runtime_ready are true,
+        // while leaving audioseal and htdemucs absent!
+        std::fs::create_dir_all(models::ort_dll_path(&tmp).parent().unwrap()).unwrap();
+        std::fs::write(models::ort_dll_path(&tmp), b"stub").unwrap();
+        let tts_dir = models::pocket_tts_dir(&tmp);
+        std::fs::create_dir_all(models::pocket_voices_dir(&tmp)).unwrap();
+        for f in [
+            "bundle.json",
+            "tokenizer.model",
+            "text_conditioner.onnx",
+            "flow_lm_main_int8.onnx",
+            "flow_lm_flow_int8.onnx",
+            "mimi_decoder_int8.onnx",
+        ] {
+            std::fs::write(tts_dir.join(f), b"stub").unwrap();
+        }
+        for v in models::AUDITED_VOICE_ALLOWLIST {
+            std::fs::write(
+                models::pocket_voices_dir(&tmp).join(format!("{}.safetensors", v.id)),
+                b"stub",
+            )
+            .unwrap();
+        }
+
+        // Core only (both opt-in flags off) -> Ok
+        assert!(validate_requested_packs(&tmp, false, false).is_ok());
+
+        // Watermark checked without AudioSeal pack -> MUST fail fast!
+        let err_wm = validate_requested_packs(&tmp, false, true).unwrap_err();
+        assert!(
+            matches!(err_wm, AiPipelineError::OptionalPackMissing { .. }),
+            "expected OptionalPackMissing for watermark, got {err_wm:?}"
+        );
+
+        // Keep Music checked without HTDemucs pack -> MUST fail fast!
+        let err_music = validate_requested_packs(&tmp, true, false).unwrap_err();
+        assert!(
+            matches!(err_music, AiPipelineError::OptionalPackMissing { .. }),
+            "expected OptionalPackMissing for music, got {err_music:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

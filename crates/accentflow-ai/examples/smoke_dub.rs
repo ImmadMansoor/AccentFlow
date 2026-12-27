@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use accentflow_ai::models::{default_models_dir, download_core_model_pack, inspect_model_pack};
 use accentflow_ai::{dub_studio_segments, transcribe_media_file, LivePhraseEngine};
-use accentflow_protocol::DubExportFormat;
+use accentflow_protocol::{DubExportFormat, VideoOverrunPolicy};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -57,6 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tx.duration_sec,
         false,
         false,
+        VideoOverrunPolicy::Reject,
         |ev| println!("  [{:5.1}%] [{}] {}", ev.percent, ev.stage, ev.detail),
     )?;
     println!(

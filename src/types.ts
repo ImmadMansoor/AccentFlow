@@ -39,6 +39,7 @@ export interface DeviceList {
 
 export type EngineStatus = "stopped" | "running" | "recovering_hot_plug" | "error";
 export type MicTestPhase = "idle" | "recording" | "playing_back" | "ready";
+export type OutputMode = "muted" | "enhanced" | "converted";
 
 export interface LiveTelemetry {
   status: EngineStatus;
@@ -49,6 +50,10 @@ export interface LiveTelemetry {
   render_sample_rate: number;
   input_resampler_active: boolean;
   virtual_routing_enabled: boolean;
+  output_mode: OutputMode;
+  output_generation: number;
+  converted_playback_active: boolean;
+  last_playback_error: string | null;
   input_rms_db: number;
   output_rms_db: number;
   output_peak_db: number;
@@ -63,7 +68,12 @@ export interface LiveTelemetry {
   wasapi_render_latency_ms: number;
   is_recording: boolean;
   recording_seconds: number;
+  recording_dropped_frames: number;
+  recording_error: string | null;
   last_recording_path: string | null;
+  phrase_capturing: boolean;
+  phrase_capture_seconds: number;
+  phrase_capture_capped: boolean;
   mic_test_phase: MicTestPhase;
   mic_test_progress: number;
   waveform: number[];
@@ -318,6 +328,7 @@ export interface StudioTranscript {
 // ============================================================================
 
 export type DubExportFormat = "wav" | "flac" | "mp3" | "video_remux";
+export type VideoOverrunPolicy = "reject" | "extend_freeze_frame";
 
 export interface DubProgressEvent {
   stage: string;
@@ -333,6 +344,8 @@ export interface DubbedSegmentReport {
   actual_end_sec: number;
   raw_tts_sec: number;
   stretch_ratio: number;
+  start_slip_ms: number;
+  end_overrun_ms: number;
   overflow_conflict: boolean;
   normalized_text: string;
 }
@@ -347,6 +360,7 @@ export interface StudioDubResult {
   overflow_count: number;
   music_preserved: boolean;
   watermark_applied: boolean;
+  output_channels: number;
   segments: DubbedSegmentReport[];
 }
 
@@ -359,4 +373,5 @@ export interface LivePhraseResult {
   total_ms: number;
   audio_duration_sec: number;
   wav_path: string;
+  playback_error: string | null;
 }

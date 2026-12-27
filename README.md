@@ -5,20 +5,22 @@
 
 **100% Free, Local, Open-Source Studio Accent & Dubbing Workbench + Zero-VRAM Broadcast Mic Cleaner.**
 
-Convert Indian / regional English into crisp, commercial-safe **British (`en-GB`)** or **American (`en-US`)** studio narration — **100% offline on any laptop CPU**.
+Convert Indian / regional English into crisp, commercial-safe **British (`en-GB`)** or **American (`en-US`)** studio narration — **100% offline on Windows x86-64 laptop CPUs (0 MB GPU VRAM)**.
 
-**Zero Python · Zero PyTorch · Zero CUDA · Zero CMake · Zero GPL · Zero `CC-BY-NC` · Zero Cloud Credits.**
+**Zero Python · Zero PyTorch · Zero CUDA · Zero CMake · Zero GPL in Cargo Tree · Zero `CC-BY-NC` · Zero Cloud Credits.**
 
 ---
 
-## Verified Real-Hardware Benchmarks (Laptop CPU, `0 MB` GPU VRAM)
+## Performance & Timing Boundaries (Windows x86-64 Laptop CPU, `0 MB` GPU VRAM)
 
-| Mode | Measured Performance | RAM / VRAM |
+| Mode | Reported Metric & Exact Measurement Boundary | RAM / VRAM |
 | :--- | :--- | :--- |
-| **Live Broadcast Mic Cleaner** (`audio-daemon.exe`) | **`31.5 ms`** local latency, `0` xruns (48 kHz WASAPI + RNNoise + EQ/Gate/Comp) | **`17 MB` RAM · `0 MB` VRAM** |
-| **Live Phrase Accent Mode** (Push-to-Speak → British RP) | **`1.28 s` total** (`218 ms` Parakeet-TDT ASR + `1,056 ms` Zero-Copy Pocket TTS = **`2.05×` RT**) | `~1.5 GB` RAM · **`0 MB` VRAM** |
+| **Live Broadcast Mic Cleaner** (`audio-daemon.exe`) | **Estimated local DSP/buffer budget:** **`31.5 ms`** local DSP (10 ms capture + 17.5 ms RNNoise + 4 ms framing) / **`57.0 ms`** w/ Virtual Cable ASRC (`0` xruns; excludes call app & network) | **`~17 MB` RAM · `0 MB` VRAM** |
+| **Push-to-Speak Phrase Mode** (British RP `stuart_bell`) | **Warm post-release conversion time:** **`1.28 s`** WAV→WAV (`218 ms` Parakeet-TDT ASR + `1,056 ms` Zero-Copy Pocket TTS on Pass 2 warm cache in `smoke_dub`; excludes speaking/hold duration & playback buffering) | `~1.5 GB` RAM · **`0 MB` VRAM** |
 | **Studio Accent Transcription** (Parakeet-TDT 0.6B v2 INT8) | **`2.71×` faster than real-time** on CPU w/ word timestamps & glossary flags | `1.2–1.6 GB` RAM · **`0 MB` VRAM** |
-| **Studio British/US Dubbing** (Zero-Copy Pocket TTS + `timestretch` + `flacenc`) | Pure-Rust `.WAV` / `.FLAC` + FFmpeg `.MP4` video remux (`-c:v copy`) | `1.2–1.6 GB` RAM (Base) / `3.5–5 GB` (Opt-in HTDemucs) |
+| **Studio British/US Dubbing** (Zero-Copy Pocket TTS + `timestretch` + `flacenc`) | Pure-Rust 48 kHz mono `.WAV` / `.FLAC` + FFmpeg `.MP3` / `.MP4` video remux (strict video-end boundary guard) | `1.2–1.6 GB` RAM (Fast) / `3.5–5 GB` (Opt-in HTDemucs, ≤20 min recommended on 8 GB PCs) |
+
+*Note: External LGPL `ffmpeg`/`ffprobe` (optional for `.mp3`/`.mp4` video remux) and downloaded ONNX model packs are installed separately from the pure-Rust Cargo workspace.*
 
 ---
 
@@ -27,16 +29,17 @@ Convert Indian / regional English into crisp, commercial-safe **British (`en-GB`
 1. **Live Broadcast Mic Cleaner (Real-Time, 0 MB VRAM):**
    - Runs inside an isolated pure-Rust system tray daemon (`audio-daemon.exe` — zero WebView2, zero `ort`, zero GPU context).
    - Pure-Rust `nnnoiseless` (RNNoise) + 0 ms 80 Hz HPF, Noise Gate (140 ms hold), 3-Band Studio EQ, Soft-Knee Compressor, and -1.0 dBFS safety limiter.
-   - Windows MMCSS `"Pro Audio"` thread priority, hot-plug recovery, Closed-Loop `rubato` Cubic Poly ASRC for VB-Cable virtual mic routing, safe **5-Second Mic Test** (no Delayed Auditory Feedback stuttering), and direct 48 kHz WAV recording.
+   - Windows MMCSS `"Pro Audio"` thread priority, hot-plug recovery, Closed-Loop `rubato` Cubic Poly ASRC for VB-Cable virtual mic routing, safe **5-Second Mic Test** (no Delayed Auditory Feedback stuttering), and off-realtime bounded-queue 48 kHz WAV recording with explicit drop/error counters.
+   - **Exclusive Virtual Cable Ownership:** The daemon enforces a single exclusive `OutputMode` (`Muted` | `Enhanced` | `Converted`) with strict non-fallback virtual device lookup and synchronous generation-tagged FIFO flush on mute/mode switch/device loss so original mic speech and converted speech can never play simultaneously into a call.
    - Click **`0-VRAM Tray`** to close the UI via `app.exit(0)` (reaping 100% of `msedgewebview2.exe`) while live mic audio keeps running in the tray at ~17 MB RAM.
 
-2. **Live Phrase Accent Mode (Consistent 1–2s, CPU-Only):**
-   - Hold the **Push-to-Speak** button, say 1–2 sentences, release → AccentFlow transcribes via **NVIDIA Parakeet-TDT 0.6B v2 INT8** and speaks in a curated **British (`en-GB`) or American (`en-US`)** voice straight to your speakers and/or Virtual Mic (Discord/Zoom/Meet).
+2. **Push-to-Speak Live Phrase Mode (Exclusive Converted Output, CPU-Only):**
+   - Hold the pointer-captured **Hold to Speak** button (up to 15 s preallocated capture with live countdown and blur-safe cancellation), release → AccentFlow transcribes via **NVIDIA Parakeet-TDT 0.6B v2 INT8** and speaks in a curated **British (`en-GB`) or American (`en-US`)** voice via the daemon's backpressured `Converted` queue and/or local headphones.
 
 3. **Studio Accent & Dubbing Workbench (Fast vs. Quality):**
-   - **Step 1 — Ingest & Transcribe:** Pure-Rust `symphonia` audio decode (`.wav`/`.mp3`/`.flac`/`.ogg`/`.aac`) + FFmpeg video extract (`.mp4`/`.mkv`) → `Silero VAD v5` (`<= 20 s` natural-pause chunking) → `Parakeet-TDT 0.6B v2 INT8`.
-   - **Step 2 — Interactive Transcript & Glossary Review:** Low-confidence (`<72%`) and Indian-English / technical watchwords (`UPI`, `API`, `K8s`, `SQL`, `Bengaluru`, `lakh`, `crore`) are highlighted in amber for 1-click fixes before synthesis.
-   - **Step 3 — Dub & Export:** Deterministic pure-Rust Text Normalizer → `sentencepiece-rust` (`<= 50`-token chunking) → Zero-Copy **Kyutai Pocket TTS** (ungated, cloning encoder excluded, audited **CC0 & CC-BY-4.0** voices only) → **3-Stage Isochronous Timeline Aligner** (silence absorption → bounded `<= 1.25×` pure-Rust `timestretch` → conflict flags) → optional **HTDemucs v4** background-music preservation & **Meta AudioSeal** 16 kHz residual watermarking (preserving 8–24 kHz studio air) → `.WAV` / `.FLAC` / `.MP3` / `.MP4` export!
+   - **Step 1 — Ingest & Transcribe:** Pure-Rust `symphonia` audio decode (`.wav`/`.mp3`/`.flac`/`.ogg`/`.aac`) + FFmpeg video extract (`.mp4`/`.mkv`) → `Silero VAD v5` (strict `<= 20.000 s` post-padding chunking) → `Parakeet-TDT 0.6B v2 INT8`.
+   - **Step 2 — Interactive Transcript & Spoken Preview:** Low-confidence (`<72%`) and Indian-English / technical watchwords are highlighted in amber. Your editable captions & `.SRT` subtitles (`C++`, `C#`, `.NET`, `SQL`) remain strictly separate from the live read-only Rust `normalize_for_tts` spoken preview (single-pass longest-match glossary + exact currency/year/leading-zero normalization).
+   - **Step 3 — Dub & Export:** `sentencepiece-rust` → Zero-Copy **Kyutai Pocket TTS** (ungated, cloning encoder excluded, audited **CC0 & CC-BY-4.0** voices only) → flushed stateful `rubato` 48 kHz resampling → **3-Stage Isochronous Timeline Aligner** with exact post-placement start-slip & overrun reporting → optional **HTDemucs v4** background-music preservation (mono bed in v0.1, peak-safe float mixing) & **Meta AudioSeal** 16 kHz residual watermarking (full-file windowed verification) → `.WAV` / `.FLAC` / `.MP3` / `.MP4` export with exact sample-level video-end overrun protection (never silently truncates speech).
 
 ---
 
@@ -45,20 +48,21 @@ Convert Indian / regional English into crisp, commercial-safe **British (`en-GB`
 ```text
 AccentFlow/
 ├── crates/
-│   ├── accentflow-protocol/   # Shared Named Pipe IPC & Studio transcript/dubbing types
+│   ├── accentflow-protocol/   # Shared Named Pipe IPC, OutputMode & Studio dubbing types
 │   ├── accentflow-dsp/        # Zero-allocation 48 kHz RNNoise + EQ/Gate/Comp/Limiter + WAV
-│   ├── accentflow-audio/      # Windows WASAPI + MMCSS + Closed-Loop ASRC + Phrase Capture/Inject
-│   ├── accentflow-ai/         # Unified `ort` (load-dynamic): Silero VAD, Parakeet-TDT,
-│   │                          # Text Normalizer, Zero-Copy Pocket TTS, Timeline Aligner,
-│   │                          # Meta AudioSeal 16 kHz Residual, Opt-in HTDemucs v4
+│   ├── accentflow-audio/      # Windows WASAPI + MMCSS + ExclusiveOutputMixer + Bounded WAV Writer
+│   ├── accentflow-ai/         # Unified `ort` (load-dynamic): Flushed Resampler, Silero VAD,
+│   │                          # Parakeet-TDT, Text Normalizer, Zero-Copy Pocket TTS,
+│   │                          # Timeline Aligner, Meta AudioSeal 16 kHz Residual, Opt-in HTDemucs v4
 │   └── audio-daemon/          # Standalone pure-Rust tray daemon (~17 MB RAM, 0 MB VRAM)
 ├── src-tauri/                 # Tauri v2 shell (`accentflow.exe`, calls app.exit(0) for 0-VRAM tray)
+├── scripts/package-windows.ps1# Locked Windows x64 portable bundler (both EXEs + SHA256SUMS)
 └── src/                       # React 19 + TypeScript + Tailwind CSS v4 Studio UI
 ```
 
 ---
 
-## Quick Start (Windows Dev)
+## Quick Start (Windows Dev & Portable Release)
 
 Prerequisites: **Rust (stable MSVC)** + **Node.js 20+** (NO Python, NO CUDA, NO CMake, NO LLVM required!).
 
@@ -70,6 +74,12 @@ cargo build --bin audio-daemon
 npm run tauri dev
 ```
 
+To build a standalone portable Windows x64 package containing both `accentflow.exe` and `audio-daemon.exe` with SHA-256 checksums:
+
+```powershell
+.\scripts\package-windows.ps1
+```
+
 On first run, click **1-Click Download Missing Models** in the Studio tab to fetch the verified local ONNX pack (`ONNX Runtime v1.32.0 CPU`, `Silero VAD v5`, `Parakeet-TDT 0.6B v2 INT8`, and `Kyutai Pocket TTS INT8 + 8 Audited US/UK Voices`).
 
 ---
@@ -77,6 +87,6 @@ On first run, click **1-Click Download Missing Models** in the Studio tab to fet
 ## Commercial-Safe Licensing & Safety Guardrails
 
 - **Core Code:** Dual-licensed under `MIT OR Apache-2.0`.
-- **Zero Non-Commercial Voices:** `cosette` (Expresso) and `jean` (EARS) are hard-banned by code and CI gate; only audited `CC0` and `CC-BY-4.0` voices are allowlisted.
+- **Exhaustive Voice Allowlist Gate:** Every voice in `AUDITED_VOICE_ALLOWLIST` is verified in Rust unit tests & CI for permitted licenses (`CC0` / `CC-BY-4.0`), non-empty provenance, uniqueness, and exact frontend parity (`cosette` and `jean` remain explicitly banned).
 - **Anti-Impersonation by Design:** Zero-shot arbitrary-person voice cloning (`mimi_encoder`) is physically absent; optional MIT **Meta AudioSeal** watermarking provides transparent provenance.
 - See [NOTICE](./NOTICE) for full third-party attributions.

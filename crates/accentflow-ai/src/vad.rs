@@ -126,7 +126,11 @@ pub fn build_chunks_from_probs(probs: &[f32], total_samples: usize) -> Vec<Speec
     let min_speech_frames = (MIN_SPEECH_MS / frame_ms).ceil() as usize;
     let min_silence_frames = (MIN_SILENCE_MS / frame_ms).ceil() as usize;
     let pad_samples = ((SPEECH_PAD_MS / 1000.0) * ASR_SAMPLE_RATE as f32) as usize;
+    let max_chunk_samples = (MAX_CHUNK_SECS * ASR_SAMPLE_RATE as f32).round() as usize;
     let max_chunk_frames = ((MAX_CHUNK_SECS * 1000.0) / frame_ms).floor() as usize;
+    // Reserve space for both leading and trailing speech pads so post-padding chunks NEVER exceed MAX_CHUNK_SECS!
+    let pad_frames = (pad_samples + VAD_WINDOW_SAMPLES - 1) / VAD_WINDOW_SAMPLES;
+    let max_raw_frames = max_chunk_frames.saturating_sub(pad_frames * 2).max(1);
 
     // 1. Collect raw speech intervals
     let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
@@ -178,12 +182,12 @@ pub fn build_chunks_from_probs(probs: &[f32], total_samples: usize) -> Vec<Speec
         return fallback;
     }
 
-    // 2. Enforce hard <= 20 s cap by splitting long nonstop speech at its lowest-VAD valley
+    // 2. Enforce strict <= 20.000 s post-padding cap by splitting long nonstop speech at lowest-VAD valley
     let mut bounded_ranges: Vec<(usize, usize)> = Vec::new();
     for (mut s, e) in raw_ranges {
-        while e - s > max_chunk_frames {
-            let search_start = s + (max_chunk_frames * 2 / 3);
-            let search_end = (s + max_chunk_frames).min(e);
+        while e - s > max_raw_frames {
+            let search_start = s + (max_raw_frames * 2 / 3);
+            let search_end = (s + max_raw_frames).min(e);
             let mut best_split = search_end;
             let mut best_prob = f32::MAX;
             for idx in search_start..search_end {
@@ -193,7 +197,7 @@ pub fn build_chunks_from_probs(probs: &[f32], total_samples: usize) -> Vec<Speec
                 }
             }
             if best_split <= s {
-                best_split = (s + max_chunk_frames).min(e);
+                best_split = (s + max_raw_frames).min(e);
             }
             bounded_ranges.push((s, best_split));
             s = best_split;
@@ -203,7 +207,7 @@ pub fn build_chunks_from_probs(probs: &[f32], total_samples: usize) -> Vec<Speec
         }
     }
 
-    // 3. Convert frame ranges to padded sample ranges without overlapping neighbors
+    // 3. Convert frame ranges to padded sample ranges without overlapping neighbors or exceeding max_chunk_samples
     let mut chunks = Vec::with_capacity(bounded_ranges.len());
     for (idx, (sf, ef)) in bounded_ranges.iter().enumerate() {
         let raw_s = sf * VAD_WINDOW_SAMPLES;
@@ -221,7 +225,10 @@ pub fn build_chunks_from_probs(probs: &[f32], total_samples: usize) -> Vec<Speec
         };
 
         let padded_s = raw_s.saturating_sub(pad_samples).max(prev_end);
-        let padded_e = (raw_e + pad_samples).min(total_samples).min(next_start);
+        let padded_e = (raw_e + pad_samples)
+            .min(total_samples)
+            .min(next_start)
+            .min(padded_s.saturating_add(max_chunk_samples));
         if padded_e > padded_s {
             chunks.push(SpeechChunk {
                 start_sample: padded_s,
@@ -240,19 +247,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_nonstop_speech_under_20s_cap() {
+    fn splits_nonstop_speech_strictly_under_20s_cap_including_padding() {
         // 45 seconds of continuous speech @ 32 ms/frame = 1,406 frames
         let mut probs = vec![0.95_f32; 1406];
-        // Insert a low-prob breathing valley around 16s (frame 500) and 33s (frame 1030)
         probs[500] = 0.25;
         probs[1030] = 0.20;
         let total_samples = 1406 * VAD_WINDOW_SAMPLES;
         let chunks = build_chunks_from_probs(&probs, total_samples);
         assert!(chunks.len() >= 3);
+        let max_samples = (MAX_CHUNK_SECS * ASR_SAMPLE_RATE as f32).round() as usize;
         for c in &chunks {
             assert!(
-                (c.end_sec - c.start_sec) <= MAX_CHUNK_SECS + 0.3,
-                "chunk exceeded 20s cap: {}s",
+                c.end_sample - c.start_sample <= max_samples,
+                "chunk exceeded strict 20.000s cap: {} samples ({}s)",
+                c.end_sample - c.start_sample,
+                c.end_sec - c.start_sec
+            );
+        }
+
+        // Exact 625-frame speech span with padding (Codex Round 3 Probe B) must also stay <= 20.000s
+        let mut cap_probs = vec![0.0_f32; 650];
+        cap_probs[12..637].fill(0.95);
+        let cap_chunks = build_chunks_from_probs(&cap_probs, 650 * VAD_WINDOW_SAMPLES);
+        assert!(!cap_chunks.is_empty());
+        for c in &cap_chunks {
+            assert!(
+                c.end_sample - c.start_sample <= max_samples,
+                "625-frame padded span exceeded 20.000s cap: {}s",
                 c.end_sec - c.start_sec
             );
         }

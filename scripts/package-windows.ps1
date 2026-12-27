@@ -1,0 +1,67 @@
+# Reproducible Windows x64 Portable Release Packager for AccentFlow
+# Builds locked release binaries for BOTH processes (`accentflow.exe` + `audio-daemon.exe`),
+# bundles license/attribution files, generates SHA-256 checksums, and stages a standalone ZIP.
+param(
+    [string]$OutDir = "dist-release"
+)
+
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $repoRoot
+try {
+    Write-Host "=== 1. Frontend Build (npm run build) ===" -ForegroundColor Cyan
+    npm ci
+    if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+    npm run build
+    if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+
+    Write-Host "=== 2. Locked Rust Release Build (audio-daemon + accentflow) ===" -ForegroundColor Cyan
+    cargo build --release --locked --bin audio-daemon --bin accentflow
+    if ($LASTEXITCODE -ne 0) { throw "cargo release build failed" }
+
+    $stageDir = Join-Path $repoRoot "$OutDir\AccentFlow-win-x64-portable"
+    if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+    New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+    $targetRelease = Join-Path $repoRoot "target\release"
+    foreach ($bin in @("accentflow.exe", "audio-daemon.exe")) {
+        $src = Join-Path $targetRelease $bin
+        if (-not (Test-Path $src)) { throw "Missing release binary: $src" }
+        Copy-Item $src (Join-Path $stageDir $bin)
+    }
+    foreach ($doc in @("README.md", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE")) {
+        $src = Join-Path $repoRoot $doc
+        if (Test-Path $src) { Copy-Item $src (Join-Path $stageDir $doc) }
+    }
+
+    # Record build provenance (toolchain versions + commit SHA)
+    $rustcVer = (rustc --version)
+    $cargoVer = (cargo --version)
+    $gitRev = (git rev-parse HEAD)
+    @(
+        "AccentFlow Windows x64 Portable Build"
+        "Commit: $gitRev"
+        "Rustc:  $rustcVer"
+        "Cargo:  $cargoVer"
+        "Command: cargo build --release --locked --bin audio-daemon --bin accentflow"
+        "Note: External FFmpeg (optional for MP3/MP4) and local ONNX packs are downloaded/provided separately."
+    ) | Set-Content (Join-Path $stageDir "BUILD-INFO.txt")
+
+    # Compute SHA-256 checksums
+    $sums = Get-ChildItem $stageDir -File | Sort-Object Name | ForEach-Object {
+        $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$h  $($_.Name)"
+    }
+    $sums | Set-Content (Join-Path $stageDir "SHA256SUMS.txt")
+
+    $zipPath = Join-Path $repoRoot "$OutDir\AccentFlow-win-x64-portable.zip"
+    if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+    Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath
+
+    $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "Staged portable release: $zipPath" -ForegroundColor Green
+    Write-Host "ZIP SHA-256: $zipHash" -ForegroundColor Green
+} finally {
+    Pop-Location
+}

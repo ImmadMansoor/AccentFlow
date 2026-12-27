@@ -4,13 +4,11 @@ use accentflow_protocol::CANONICAL_SAMPLE_RATE;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
-use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
-};
 use thiserror::Error;
 
 use crate::media::load_media_as_44k_stereo;
 use crate::models::htdemucs_model_path;
+use crate::resample::resample_mono_exact;
 
 /// StemSplitio/htdemucs-ft-vocals-onnx fixed segment contract (7.8 s @ 44.1 kHz = 343,980 samples).
 const DEMUCS_SR: u32 = 44_100;
@@ -141,42 +139,8 @@ fn make_transition_window(len: usize, transition: usize) -> Vec<f32> {
 }
 
 fn resample_44k_to_48k(input: &[f32]) -> Result<Vec<f32>, HtDemucsError> {
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-    let chunk_size = 1024usize;
-    let params = SincInterpolationParameters {
-        sinc_len: 128,
-        f_cutoff: 0.94,
-        interpolation: SincInterpolationType::Linear,
-        oversampling_factor: 128,
-        window: WindowFunction::BlackmanHarris2,
-    };
-    let ratio = CANONICAL_SAMPLE_RATE as f64 / DEMUCS_SR as f64;
-    let mut resampler = SincFixedIn::<f32>::new(ratio, 1.05, params, chunk_size, 1)
-        .map_err(|e| HtDemucsError::Resample(e.to_string()))?;
-
-    let mut out = Vec::with_capacity(((input.len() as f64 * ratio) as usize) + 1024);
-    let mut buf = vec![vec![0.0_f32; chunk_size]];
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let end = (pos + chunk_size).min(input.len());
-        let len = end - pos;
-        buf[0][..len].copy_from_slice(&input[pos..end]);
-        if len < chunk_size {
-            buf[0][len..].fill(0.0);
-        }
-        let res = resampler
-            .process(&buf, None)
-            .map_err(|e| HtDemucsError::Resample(e.to_string()))?;
-        if let Some(ch0) = res.first() {
-            out.extend_from_slice(ch0);
-        }
-        pos += chunk_size;
-    }
-    let expected = ((input.len() as f64 * ratio).round() as usize).min(out.len());
-    out.truncate(expected);
-    Ok(out)
+    resample_mono_exact(input, DEMUCS_SR, CANONICAL_SAMPLE_RATE, None)
+        .map_err(HtDemucsError::Resample)
 }
 
 #[cfg(test)]

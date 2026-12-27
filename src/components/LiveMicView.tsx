@@ -141,16 +141,33 @@ export const LiveMicView: React.FC<Props> = ({
 
         {/* Live Telemetry Chips */}
         <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-          <span className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-300">
-            Local:{" "}
+          <span
+            className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-300"
+            title="Estimated local DSP + WASAPI buffer budget (not an acoustic loopback measurement)"
+          >
+            Est. Local:{" "}
             <strong className="text-cyan-300">
-              {isRunning ? `${telemetry.estimated_local_latency_ms.toFixed(0)} ms` : "—"}
+              {isRunning ? `${telemetry.estimated_local_latency_ms.toFixed(1)} ms` : "—"}
+            </strong>
+          </span>
+          <span className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-300">
+            Cable:{" "}
+            <strong
+              className={
+                telemetry.output_mode === "converted"
+                  ? "text-emerald-300"
+                  : telemetry.output_mode === "enhanced"
+                  ? "text-cyan-300"
+                  : "text-slate-400"
+              }
+            >
+              {telemetry.output_mode.toUpperCase()}
             </strong>
           </span>
           <span className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-300">
             ASRC:{" "}
             <strong className="text-emerald-300">
-              {virtualRouting && isRunning
+              {telemetry.output_mode === "enhanced" && isRunning
                 ? `${telemetry.asrc_ppm_offset >= 0 ? "+" : ""}${telemetry.asrc_ppm_offset.toFixed(1)} ppm`
                 : "BYPASS"}
             </strong>
@@ -174,10 +191,22 @@ export const LiveMicView: React.FC<Props> = ({
         </div>
       )}
 
-      {telemetry.last_error && (
+      {(telemetry.last_error || telemetry.recording_error || telemetry.last_playback_error) && (
         <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-          <span>{telemetry.last_error}</span>
+          <span>
+            {telemetry.last_error ?? telemetry.recording_error ?? telemetry.last_playback_error}
+          </span>
+        </div>
+      )}
+
+      {telemetry.recording_dropped_frames > 0 && (
+        <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+          <span>
+            WAV recorder dropped {telemetry.recording_dropped_frames} frames (10 ms each) due to
+            disk stalls.
+          </span>
         </div>
       )}
 
@@ -248,7 +277,7 @@ export const LiveMicView: React.FC<Props> = ({
                     onChange={(e) => onSelectOutput(e.target.value)}
                     className="w-full rounded-xl border border-slate-700/80 bg-[#0b0f19] px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
                   >
-                    <option value="">Auto-detect Virtual Cable / Default</option>
+                    <option value="">-- Select Explicit Virtual Cable (No Speaker Fallback) --</option>
                     {devices.outputs.map((dev) => (
                       <option key={dev.id} value={dev.id}>
                         {dev.is_virtual_cable ? "★ " : ""}

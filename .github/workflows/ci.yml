@@ -27,28 +27,33 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run Rust Workspace Unit Tests (DSP, VAD, Parakeet, TN, Voices, FLAC, HTDemucs)
-        run: cargo test --workspace
+      - name: Run Rust Workspace Unit Tests (DSP, Exclusive Mixer, Resampler, VAD, TN, Voices, FLAC, Video Boundary, AudioSeal)
+        run: cargo test --workspace --locked
 
-      - name: Build Both Two-Process Binaries (audio-daemon + accentflow)
-        run: cargo build --workspace
+      - name: Build Locked Release Two-Process Binaries (audio-daemon + accentflow)
+        run: cargo build --workspace --release --locked
 
-      - name: CI Gate — Zero CMake / LLVM / GPL espeak / ring in Dependency Tree
+      - name: CI Gate — Zero CMake / LLVM / GPL espeak / ring in Cargo Tree (with exit-code check)
         shell: pwsh
         run: |
-          $bad = cargo tree --workspace | Select-String -Pattern "\b(cmake|bindgen|onig_sys|esaxx-rs|sentencepiece-sys|espeak|ring)\b"
+          $tree = cargo tree --workspace --locked 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "cargo tree failed with exit code $LASTEXITCODE:`n$tree"
+            exit 1
+          }
+          $bad = $tree | Select-String -Pattern "\b(cmake|bindgen|onig_sys|esaxx-rs|sentencepiece-sys|espeak|ring)\b"
           if ($bad) {
-            Write-Error "Forbidden native/GPL dependency detected:`n$bad"
+            Write-Error "Forbidden native/GPL crate detected in Cargo dependency tree:`n$bad"
             exit 1
           }
-          Write-Output "PASSED: Zero cmake/bindgen/onig_sys/esaxx-rs/sentencepiece-sys/espeak/ring!"
+          Write-Output "PASSED: cargo tree succeeded with zero cmake/bindgen/onig_sys/esaxx-rs/sentencepiece-sys/espeak/ring!"
 
-      - name: CI Gate — Zero CC-BY-NC Voices in Allowlist
+      - name: CI Gate — Exhaustive Commercial-Safe Voice Allowlist & Frontend Parity
         shell: pwsh
         run: |
-          $models = Get-Content "crates/accentflow-ai/src/models.rs" -Raw
-          if ($models -match 'id:\s*"(cosette|jean)"') {
-            Write-Error "Non-commercial CC-BY-NC voice found in AUDITED_VOICE_ALLOWLIST!"
+          cargo test -p accentflow-ai --locked voice_allowlist
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Voice allowlist / UI parity gate failed!"
             exit 1
           }
-          Write-Output "PASSED: Voice allowlist is 100% CC0 / CC-BY-4.0 commercial-safe!"
+          Write-Output "PASSED: Voice allowlist validated exhaustively (CC0/CC-BY-4.0 + provenance + UI parity)!"

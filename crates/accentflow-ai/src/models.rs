@@ -40,18 +40,91 @@ pub struct AuditedVoiceEntry {
     pub id: &'static str,
     pub accent: &'static str,
     pub license: &'static str,
+    pub provenance: &'static str,
 }
 
+pub const PERMITTED_COMMERCIAL_LICENSES: &[&str] = &["CC0", "CC-BY-4.0"];
+
 pub const AUDITED_VOICE_ALLOWLIST: &[AuditedVoiceEntry] = &[
-    AuditedVoiceEntry { id: "stuart_bell", accent: "en-GB", license: "CC0" },
-    AuditedVoiceEntry { id: "peter_yearsley", accent: "en-GB", license: "CC0" },
-    AuditedVoiceEntry { id: "alba", accent: "en-GB", license: "CC-BY-4.0" },
-    AuditedVoiceEntry { id: "eve", accent: "en-GB", license: "CC-BY-4.0" },
-    AuditedVoiceEntry { id: "bill_boerst", accent: "en-US", license: "CC0" },
-    AuditedVoiceEntry { id: "marius", accent: "en-US", license: "CC0" },
-    AuditedVoiceEntry { id: "jane", accent: "en-US", license: "CC-BY-4.0" },
-    AuditedVoiceEntry { id: "caro_davy", accent: "en-US", license: "CC0" },
+    AuditedVoiceEntry {
+        id: "stuart_bell",
+        accent: "en-GB",
+        license: "CC0",
+        provenance: "kyutai/pocket-tts-without-voice-cloning (LibriVox public domain)",
+    },
+    AuditedVoiceEntry {
+        id: "peter_yearsley",
+        accent: "en-GB",
+        license: "CC0",
+        provenance: "kyutai/pocket-tts-without-voice-cloning (LibriVox public domain)",
+    },
+    AuditedVoiceEntry {
+        id: "alba",
+        accent: "en-GB",
+        license: "CC-BY-4.0",
+        provenance: "kyutai/pocket-tts-without-voice-cloning (VCTK CC-BY-4.0)",
+    },
+    AuditedVoiceEntry {
+        id: "eve",
+        accent: "en-GB",
+        license: "CC-BY-4.0",
+        provenance: "kyutai/pocket-tts-without-voice-cloning (VCTK CC-BY-4.0)",
+    },
+    AuditedVoiceEntry {
+        id: "bill_boerst",
+        accent: "en-US",
+        license: "CC0",
+        provenance: "kyutai/pocket-tts-without-voice-cloning (LibriVox public domain)",
+    },
+    AuditedVoiceEntry {
+        id: "marius",
+        accent: "en-US",
+        license: "CC0",
+        provenance: "kyutai/pocket-tts-without-voice-cloning (LibriVox public domain)",
+    },
+    AuditedVoiceEntry {
+        id: "jane",
+        accent: "en-US",
+        license: "CC-BY-4.0",
+        provenance: "kyutai/pocket-tts-without-voice-cloning (VCTK CC-BY-4.0)",
+    },
+    AuditedVoiceEntry {
+        id: "caro_davy",
+        accent: "en-US",
+        license: "CC0",
+        provenance: "kyutai/pocket-tts-without-voice-cloning (LibriVox public domain)",
+    },
 ];
+
+/// Exhaustively validates an allowlist slice against commercial-safe license values,
+/// duplicate IDs, and non-empty provenance metadata.
+pub fn validate_voice_allowlist(entries: &[AuditedVoiceEntry]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        if entry.id.trim().is_empty() {
+            return Err("Empty voice ID in allowlist".into());
+        }
+        if !seen.insert(entry.id) {
+            return Err(format!("Duplicate voice ID in allowlist: {}", entry.id));
+        }
+        if !PERMITTED_COMMERCIAL_LICENSES.contains(&entry.license) {
+            return Err(format!(
+                "Disallowed license '{}' for voice '{}' (permitted: {:?})",
+                entry.license, entry.id, PERMITTED_COMMERCIAL_LICENSES
+            ));
+        }
+        if entry.provenance.trim().is_empty() {
+            return Err(format!("Missing provenance metadata for voice '{}'", entry.id));
+        }
+        if !matches!(entry.accent, "en-GB" | "en-US") {
+            return Err(format!(
+                "Unsupported accent '{}' for voice '{}'",
+                entry.accent, entry.id
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub fn lookup_audited_voice(voice_id: &str) -> Option<&'static AuditedVoiceEntry> {
     AUDITED_VOICE_ALLOWLIST.iter().find(|v| v.id == voice_id)
@@ -595,11 +668,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voice_allowlist_hard_bans_cc_by_nc_voices() {
+    fn voice_allowlist_hard_bans_cc_by_nc_and_validates_all_entries() {
+        // Explicit regression checks for historically disallowed CC-BY-NC voices
         assert!(lookup_audited_voice("cosette").is_none());
         assert!(lookup_audited_voice("jean").is_none());
-        assert_eq!(lookup_audited_voice("stuart_bell").unwrap().license, "CC0");
-        assert_eq!(lookup_audited_voice("bill_boerst").unwrap().license, "CC0");
-        assert_eq!(lookup_audited_voice("alba").unwrap().license, "CC-BY-4.0");
+
+        // Exhaustive allowlist check (license allowlist, no duplicates, non-empty provenance)
+        validate_voice_allowlist(AUDITED_VOICE_ALLOWLIST).expect("allowlist must be valid");
+
+        // Fictitious third disallowed entry MUST fail even if absent from any name regex
+        let bad = [AuditedVoiceEntry {
+            id: "unknown_nc_voice",
+            accent: "en-GB",
+            license: "CC-BY-NC-4.0",
+            provenance: "some dataset",
+        }];
+        assert!(validate_voice_allowlist(&bad).is_err());
+
+        // Duplicate ID MUST fail
+        let dup = [AUDITED_VOICE_ALLOWLIST[0], AUDITED_VOICE_ALLOWLIST[0]];
+        assert!(validate_voice_allowlist(&dup).is_err());
+
+        // Missing provenance MUST fail
+        let no_prov = [AuditedVoiceEntry {
+            id: "clean_id",
+            accent: "en-US",
+            license: "CC0",
+            provenance: "",
+        }];
+        assert!(validate_voice_allowlist(&no_prov).is_err());
+    }
+
+    #[test]
+    fn voice_allowlist_matches_frontend_typescript_manifest() {
+        let ts_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("src")
+            .join("types.ts");
+        let ts = fs::read_to_string(&ts_path).expect("read src/types.ts");
+        for v in AUDITED_VOICE_ALLOWLIST {
+            let id_pat = format!("id: \"{}\"", v.id);
+            assert!(
+                ts.contains(&id_pat),
+                "Rust allowlist voice '{}' missing from src/types.ts",
+                v.id
+            );
+        }
+        assert!(!ts.contains("id: \"cosette\""));
+        assert!(!ts.contains("id: \"jean\""));
     }
 }

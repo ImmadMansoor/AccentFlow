@@ -159,6 +159,20 @@ fn handle_command(
                 },
             }
         }
+        DaemonCommand::SetOutputMode { mode, output_id } => {
+            let mut guard = engine.lock().unwrap();
+            match guard.set_output_mode(mode, output_id) {
+                Ok(()) => DaemonResponse::Telemetry(guard.get_telemetry()),
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::CancelConvertedPlayback => {
+            let guard = engine.lock().unwrap();
+            guard.cancel_converted_playback();
+            DaemonResponse::Telemetry(guard.get_telemetry())
+        }
         DaemonCommand::StartPhraseCapture => {
             let guard = engine.lock().unwrap();
             match guard.start_phrase_capture() {
@@ -179,6 +193,13 @@ fn handle_command(
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
                 },
+            }
+        }
+        DaemonCommand::CancelPhraseCapture => {
+            let guard = engine.lock().unwrap();
+            guard.cancel_phrase_capture();
+            DaemonResponse::Ok {
+                message: "Cancelled live phrase capture".into(),
             }
         }
         DaemonCommand::InjectAudioFile {

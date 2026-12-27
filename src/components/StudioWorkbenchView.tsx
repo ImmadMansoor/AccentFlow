@@ -30,6 +30,7 @@ import {
   type StudioTranscript,
   type TranscriptSegment,
   type TranscriptionProgressEvent,
+  type VideoOverrunPolicy,
 } from "../types";
 
 interface Props {
@@ -49,10 +50,13 @@ function fmtMb(bytes: number): string {
 export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
   const [qualityMode, setQualityMode] = useState<"fast" | "quality">("fast");
   const [keepMusic, setKeepMusic] = useState(false);
-  const [watermarkEnabled, setWatermarkEnabled] = useState(true);
+  const [watermarkEnabled, setWatermarkEnabled] = useState(false);
   const [glossaryText, setGlossaryText] = useState(
-    "UPI -> U P I\nAPI -> A P I\nSQL -> S Q L\nK8s -> Kubernetes\nBengaluru -> Bengaluru\nlakh -> hundred thousand\ncrore -> ten million"
+    "UPI -> U P I\nAPI -> A P I\nSQL -> S Q L\nK8s -> Kubernetes\nC++ -> C plus plus\nC# -> C sharp\n.NET -> dot net\nlakh -> hundred thousand\ncrore -> ten million"
   );
+  const [spokenPreviews, setSpokenPreviews] = useState<string[]>([]);
+  const [showSpokenPreview, setShowSpokenPreview] = useState(true);
+  const [videoOverrunPolicy, setVideoOverrunPolicy] = useState<VideoOverrunPolicy>("reject");
 
   // Phase 2 live state
   const [modelStatus, setModelStatus] = useState<ModelPackStatus | null>(null);
@@ -168,20 +172,32 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
     }
   };
 
-  const handleApplyGlossary = () => {
-    if (segments.length === 0 || glossaryPairs.length === 0) return;
-    setSegments((prev) =>
-      prev.map((seg) => {
-        let updated = seg.text;
-        for (const { from, to } of glossaryPairs) {
-          const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          const re = new RegExp(`\\b${escaped}\\b`, "gi");
-          updated = updated.replace(re, to);
-        }
-        return { ...seg, text: updated };
-      })
-    );
-  };
+  // Keep editable display/SRT captions strictly separate from derived spoken text:
+  // query the exact Rust `normalize_for_tts` engine for live pronunciation preview without mutating seg.text.
+  const refreshSpokenPreview = useCallback(async () => {
+    if (!isTauriRuntime() || segments.length === 0) {
+      setSpokenPreviews([]);
+      return;
+    }
+    try {
+      const pairs: [string, string][] = glossaryPairs.map((p) => [p.from, p.to]);
+      const previews = await daemonApi.previewNormalizedSegments(
+        segments.map((s) => s.text),
+        pairs
+      );
+      setSpokenPreviews(previews);
+    } catch {
+      // ignore preview error while editing
+    }
+  }, [segments, glossaryPairs]);
+
+  useEffect(() => {
+    if (!showSpokenPreview || segments.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void refreshSpokenPreview();
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [showSpokenPreview, refreshSpokenPreview, segments.length]);
 
   const handleEditSegment = (id: number, nextText: string) => {
     setSegments((prev) => prev.map((s) => (s.id === id ? { ...s, text: nextText } : s)));
@@ -208,6 +224,21 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
     if (!isTauriRuntime() || segments.length === 0 || dubbing) return;
     setErrorMsg(null);
     setExportNotice(null);
+
+    // Fail fast before file dialog if user checked an optional add-on whose model pack is not installed
+    if (keepMusic && !modelStatus?.htdemucs_ready) {
+      setErrorMsg(
+        "Keep Background Music is checked, but HTDemucs v4 (~166 MB) is not downloaded. Download the add-on or uncheck Keep Background Music."
+      );
+      return;
+    }
+    if (watermarkEnabled && !modelStatus?.audioseal_ready) {
+      setErrorMsg(
+        "AudioSeal Watermark is checked, but Meta AudioSeal (~57 MB) is not downloaded. Download the add-on or uncheck AudioSeal Watermark."
+      );
+      return;
+    }
+
     setDubbing(true);
     setDubProgress({ stage: "loading_tts", detail: "Starting Kyutai Pocket TTS...", percent: 4 });
     try {
@@ -220,12 +251,13 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
         selectedMediaPath || null,
         transcript?.duration_sec ?? 0,
         keepMusic,
-        watermarkEnabled
+        watermarkEnabled,
+        videoOverrunPolicy
       );
       if (res) {
         setDubResult(res);
         setExportNotice(
-          `Dubbed ${res.total_duration_sec.toFixed(1)}s in ${res.processing_time_sec.toFixed(
+          `Dubbed ${res.total_duration_sec.toFixed(1)}s (${res.output_channels === 1 ? "mono" : "stereo"}) in ${res.processing_time_sec.toFixed(
             1
           )}s (${res.voice_id}, ${res.voice_license}) → ${res.output_path}`
         );
@@ -443,9 +475,11 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
                 <div className="flex items-center gap-2.5">
                   <Music2 className="h-4 w-4 text-indigo-400" />
                   <div>
-                    <div className="text-xs font-semibold text-slate-200">Keep Background Music</div>
+                    <div className="text-xs font-semibold text-slate-200">
+                      Keep Background Music (Mono Bed)
+                    </div>
                     <div className="text-[11px] text-slate-400">
-                      HTDemucs v4 (MIT • 3.5–5 GB RAM on x86)
+                      HTDemucs v4 (MIT • ≤20 min recommended on 8 GB PC)
                     </div>
                   </div>
                 </div>
@@ -613,17 +647,22 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
             <div className="mb-2 flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
                 <BookOpen className="h-4 w-4 text-cyan-400" />
-                Indian-English & Tech Glossary
+                Spoken Pronunciation Glossary
               </div>
               {segments.length > 0 && (
                 <button
-                  onClick={handleApplyGlossary}
+                  onClick={() => setShowSpokenPreview((v) => !v)}
                   className="cursor-pointer rounded-lg bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/25"
                 >
-                  Apply to Transcript
+                  {showSpokenPreview ? "Hide Spoken Preview" : "Show Spoken Preview"}
                 </button>
               )}
             </div>
+            <p className="mb-2 text-[10px] leading-relaxed text-slate-400">
+              Applied only during TTS synthesis via Rust single-pass normalization. Keeps your
+              captions &amp; <code>.SRT</code> spelling (e.g. <code>C++</code>, <code>C#</code>,{" "}
+              <code>.NET</code>) untouched.
+            </p>
             <textarea
               rows={4}
               value={glossaryText}
@@ -674,7 +713,10 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
           </div>
 
           <div className="space-y-3">
-            {visibleSegments.map((seg) => (
+            {visibleSegments.map((seg) => {
+              const segIdx = segments.findIndex((s) => s.id === seg.id);
+              const spokenLine = segIdx >= 0 ? spokenPreviews[segIdx] : undefined;
+              return (
               <div
                 key={seg.id}
                 className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3.5"
@@ -714,13 +756,21 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
                   )}
                 </div>
 
-                {/* Editable Segment Text */}
+                {/* Editable Segment Caption (preserved verbatim for SRT) */}
                 <textarea
                   rows={2}
                   value={seg.text}
                   onChange={(e) => handleEditSegment(seg.id, e.target.value)}
                   className="w-full rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
                 />
+
+                {/* Read-Only Rust Spoken Pronunciation Preview */}
+                {showSpokenPreview && spokenLine && (
+                  <div className="mt-1.5 rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-2.5 py-1.5 text-[11px] text-cyan-200/90">
+                    <span className="mr-1.5 font-semibold text-cyan-300">TTS Spoken:</span>
+                    {spokenLine}
+                  </div>
+                )}
 
                 {/* Word-Level Confidence & Timestamp Chips */}
                 <div className="mt-2 flex flex-wrap gap-1.5">
@@ -741,7 +791,8 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
                   ))}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -849,6 +900,20 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
               ))}
             </div>
 
+            {exportFormat === "video_remux" && (
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-400">If speech exceeds video end:</span>
+                <select
+                  value={videoOverrunPolicy}
+                  onChange={(e) => setVideoOverrunPolicy(e.target.value as VideoOverrunPolicy)}
+                  className="rounded-lg border border-slate-700 bg-[#0b0f19] px-2.5 py-1.5 text-[11px] text-slate-200 focus:border-cyan-500 focus:outline-none"
+                >
+                  <option value="reject">Reject Overrun (Never Truncate Speech)</option>
+                  <option value="extend_freeze_frame">Freeze-Extend Final Video Frame</option>
+                </select>
+              </div>
+            )}
+
             <div className="flex items-center gap-2">
               {dubResult && (
                 <button
@@ -898,16 +963,28 @@ export const StudioWorkbenchView: React.FC<Props> = ({ lastRecordingPath }) => {
             </div>
           )}
 
+          {keepMusic && transcript && transcript.duration_sec > 1200 && (
+            <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-[11px] text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <span>
+                Long recording ({(transcript.duration_sec / 60).toFixed(1)} min) with HTDemucs
+                Quality Mode enabled. v0.1 holds 44.1 kHz separation buffers in RAM (~530 MB per 10
+                min + model weights); &gt;20 min clips may exceed 8 GB systems.
+              </span>
+            </div>
+          )}
+
           {dubResult && (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3.5 py-2.5 text-[11px] text-emerald-200">
               <span className="flex items-center gap-1.5">
                 <ShieldCheck className="h-4 w-4 text-emerald-400" />
                 Voice: <strong>{dubResult.voice_id}</strong> ({dubResult.voice_license}) •{" "}
+                {dubResult.output_channels === 1 ? "Mono 48 kHz" : "Stereo 48 kHz"} •{" "}
                 {dubResult.segments.length} aligned segments •{" "}
                 {dubResult.overflow_count === 0
-                  ? "Zero timeline overflow conflicts"
-                  : `${dubResult.overflow_count} tight segments capped at 1.25×`}
-                {dubResult.music_preserved ? " • Music Preserved" : ""}
+                  ? "Zero timeline conflicts"
+                  : `${dubResult.overflow_count} timing conflict(s) flagged`}
+                {dubResult.music_preserved ? " • Music Preserved (Mono)" : ""}
                 {dubResult.watermark_applied ? " • AudioSeal Watermarked" : ""}
               </span>
             </div>

@@ -7,13 +7,14 @@ use accentflow_ai::models::{
     default_models_dir, download_audioseal_addon, download_core_model_pack,
     download_htdemucs_addon, inspect_model_pack,
 };
+use accentflow_ai::text_norm::normalize_for_tts;
 use accentflow_ai::{
     dub_studio_segments, export_segments_to_srt, transcribe_media_file, LivePhraseEngine,
 };
 use accentflow_protocol::{
     DaemonCommand, DaemonResponse, DeviceList, DiagnosticsReport, DspConfig, DubExportFormat,
-    LivePhraseResult, LiveTelemetry, ModelPackStatus, StudioDubResult, StudioTranscript,
-    TranscriptSegment, DAEMON_PIPE_NAME,
+    LivePhraseResult, LiveTelemetry, ModelPackStatus, OutputMode, StudioDubResult,
+    StudioTranscript, TranscriptSegment, VideoOverrunPolicy, DAEMON_PIPE_NAME,
 };
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -26,7 +27,8 @@ fn find_daemon_executable() -> Option<PathBuf> {
             if sibling.exists() {
                 return Some(sibling);
             }
-            // Dev mode fallback: workspace target/debug or target/release
+            // Dev-only fallback: NEVER search Cargo dev target directories in packaged release builds!
+            #[cfg(debug_assertions)]
             if let Some(parent) = dir.parent() {
                 for sub in ["debug", "release"] {
                     let cand = parent.join(sub).join("audio-daemon.exe");
@@ -71,8 +73,8 @@ async fn send_raw_once(cmd: &DaemonCommand) -> Result<DaemonResponse, String> {
 async fn send_to_daemon(cmd: DaemonCommand) -> Result<DaemonResponse, String> {
     match send_raw_once(&cmd).await {
         Ok(resp) => Ok(resp),
-        Err(_) => {
-            // Auto-spawn pure-Rust zero-VRAM audio-daemon.exe if not already running
+        Err(first_err) => {
+            // Auto-spawn pure-Rust zero-VRAM audio-daemon.exe if packaged beside accentflow.exe
             if let Some(daemon_exe) = find_daemon_executable() {
                 let _ = Command::new(daemon_exe).spawn();
                 for _ in 0..15 {
@@ -81,8 +83,12 @@ async fn send_to_daemon(cmd: DaemonCommand) -> Result<DaemonResponse, String> {
                         return Ok(resp);
                     }
                 }
+                send_raw_once(&cmd).await
+            } else {
+                Err(format!(
+                    "audio-daemon.exe is missing beside accentflow.exe ({first_err})"
+                ))
             }
-            send_raw_once(&cmd).await
         }
     }
 }
@@ -166,6 +172,27 @@ async fn stop_engine() -> Result<LiveTelemetry, String> {
         DaemonResponse::Telemetry(t) => Ok(t),
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected response to StopEngine".into()),
+    }
+}
+
+#[tauri::command]
+async fn set_output_mode(
+    mode: OutputMode,
+    output_id: Option<String>,
+) -> Result<LiveTelemetry, String> {
+    match send_to_daemon(DaemonCommand::SetOutputMode { mode, output_id }).await? {
+        DaemonResponse::Telemetry(t) => Ok(t),
+        DaemonResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response to SetOutputMode".into()),
+    }
+}
+
+#[tauri::command]
+async fn cancel_converted_playback() -> Result<LiveTelemetry, String> {
+    match send_to_daemon(DaemonCommand::CancelConvertedPlayback).await? {
+        DaemonResponse::Telemetry(t) => Ok(t),
+        DaemonResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response to CancelConvertedPlayback".into()),
     }
 }
 
@@ -349,6 +376,14 @@ async fn export_transcript_srt(
 struct LivePhraseState(Mutex<Option<LivePhraseEngine>>);
 
 #[tauri::command]
+fn preview_normalized_segments(texts: Vec<String>, glossary: Vec<(String, String)>) -> Vec<String> {
+    texts
+        .iter()
+        .map(|t| normalize_for_tts(t, &glossary))
+        .collect()
+}
+
+#[tauri::command]
 async fn dub_and_export_studio(
     app: AppHandle,
     segments: Vec<TranscriptSegment>,
@@ -359,6 +394,7 @@ async fn dub_and_export_studio(
     min_duration_sec: f32,
     keep_music: bool,
     watermark_enabled: bool,
+    video_overrun_policy: Option<VideoOverrunPolicy>,
 ) -> Result<Option<StudioDubResult>, String> {
     let (default_name, filter_name, filter_ext) = match format {
         DubExportFormat::Wav => ("accentflow-dubbed.wav", "WAV Studio Audio", "wav"),
@@ -388,6 +424,7 @@ async fn dub_and_export_studio(
         .as_secs();
     let preview_wav = std::env::temp_dir().join(format!("accentflow-dub-preview-{ts}.wav"));
     let orig_vid = original_media_path.map(PathBuf::from);
+    let overrun_policy = video_overrun_policy.unwrap_or(VideoOverrunPolicy::Reject);
 
     let res = tokio::task::spawn_blocking(move || {
         dub_studio_segments(
@@ -402,6 +439,7 @@ async fn dub_and_export_studio(
             min_duration_sec,
             keep_music,
             watermark_enabled,
+            overrun_policy,
             |ev| {
                 let _ = app.emit("dub-progress", ev);
             },
@@ -472,6 +510,15 @@ async fn live_phrase_ptt_start() -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn live_phrase_ptt_cancel() -> Result<(), String> {
+    match send_to_daemon(DaemonCommand::CancelPhraseCapture).await? {
+        DaemonResponse::Ok { .. } => Ok(()),
+        DaemonResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response to CancelPhraseCapture".into()),
+    }
+}
+
+#[tauri::command]
 async fn live_phrase_ptt_stop(
     state: State<'_, LivePhraseState>,
     voice_id: String,
@@ -522,15 +569,28 @@ async fn live_phrase_ptt_stop(
 
     // Return warm engine back to state
     *state.0.lock().unwrap() = Some(engine);
-    let phrase_res = result?;
+    let mut phrase_res = result?;
 
     if !phrase_res.transcript.trim().is_empty() && (route_to_virtual || preview_on_speakers) {
-        let _ = send_to_daemon(DaemonCommand::InjectAudioFile {
+        match send_to_daemon(DaemonCommand::InjectAudioFile {
             wav_path: phrase_res.wav_path.clone(),
             route_to_virtual,
             preview_on_speakers,
         })
-        .await;
+        .await
+        {
+            Ok(DaemonResponse::Ok { .. }) => {}
+            Ok(DaemonResponse::Error { message }) => {
+                // Keep converted WAV & transcript available for Replay while surfacing the routing error!
+                phrase_res.playback_error = Some(message);
+            }
+            Ok(_) => {
+                phrase_res.playback_error = Some("Unexpected IPC response to InjectAudioFile".into());
+            }
+            Err(err) => {
+                phrase_res.playback_error = Some(err);
+            }
+        }
     }
 
     Ok(phrase_res)
@@ -549,6 +609,8 @@ pub fn run() {
             set_dsp_config,
             start_engine,
             stop_engine,
+            set_output_mode,
+            cancel_converted_playback,
             start_studio_recording,
             stop_studio_recording,
             run_mic_test,
@@ -562,12 +624,14 @@ pub fn run() {
             pick_media_file,
             transcribe_studio_media,
             export_transcript_srt,
+            preview_normalized_segments,
             dub_and_export_studio,
             play_wav_preview,
             warmup_live_phrase,
             unload_live_phrase,
             is_live_phrase_warm,
             live_phrase_ptt_start,
+            live_phrase_ptt_cancel,
             live_phrase_ptt_stop,
         ])
         .run(tauri::generate_context!())

@@ -1,36 +1,37 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use accentflow_dsp::{BroadcastDspChain, StudioWavRecorder};
 use accentflow_protocol::{
-    DspConfig, EngineStatus, LiveTelemetry, MicTestPhase, CANONICAL_SAMPLE_RATE, RNNOISE_FRAME_SIZE,
+    DspConfig, EngineStatus, LiveTelemetry, MicTestPhase, OutputMode, CANONICAL_SAMPLE_RATE,
+    RNNOISE_FRAME_SIZE,
 };
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Producer, Split};
 use ringbuf::HeapRb;
 use rubato::{
-    FastFixedOut, PolynomialDegree, Resampler, SincFixedIn, SincInterpolationParameters,
-    SincInterpolationType, WindowFunction,
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use thiserror::Error;
 use wasapi::{
     get_default_device, Device, DeviceCollection, Direction, SampleType, ShareMode, WaveFormat,
 };
 
+use crate::mixer::{
+    ExclusiveOutputMixer, StreamingToCanonicalResampler, CONVERTED_RINGBUF_CAPACITY_SAMPLES,
+    RINGBUF_CAPACITY_SAMPLES,
+};
 use crate::mmcss::MmcssGuard;
 
-/// Target fill level of the dual-clock SPSC ring buffer (15 ms @ 48 kHz = 720 samples).
-const TARGET_FILL_SAMPLES: usize = 720;
-/// Total capacity of the dual-clock SPSC ring buffer (30 ms @ 48 kHz = 1,440 samples).
-const RINGBUF_CAPACITY_SAMPLES: usize = 1_440;
-/// Maximum allowed relative ASRC ratio swing (+/- 2,000 ppm = +/- 0.002).
-const MAX_ASRC_RATIO_DELTA: f64 = 0.002;
-/// Maximum slew rate per 10 ms frame (<10 ppm/s -> 0.1 ppm per 10 ms).
-const MAX_ASRC_SLEW_PER_FRAME: f64 = 1e-7;
-/// 5 ms raised-cosine xrun smoothing ramp @ 48 kHz.
-const XRUN_FADE_SAMPLES: usize = 240;
+/// Hard maximum Live Phrase Push-to-Talk capture duration (15 s @ 48 kHz = 720,000 samples).
+pub const MAX_PHRASE_CAPTURE_SECS: usize = 15;
+const MAX_PHRASE_CAPTURE_SAMPLES: usize = CANONICAL_SAMPLE_RATE as usize * MAX_PHRASE_CAPTURE_SECS;
+
+/// Bounded capacity of the off-realtime Studio WAV writer channel (256 * 10 ms = 2.56 s disk stall headroom).
+const WAV_WRITER_QUEUE_FRAMES: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -40,24 +41,38 @@ pub enum AudioError {
     Resampler(String),
     #[error("Recorder error: {0}")]
     Recorder(String),
+    #[error("Virtual audio endpoint not found or disconnected: {0}")]
+    DeviceNotFound(String),
+    #[error("Routing conflict: {0}")]
+    RoutingConflict(String),
     #[error("Audio engine is not running")]
     NotRunning,
 }
 
-#[derive(Clone)]
-struct RunParams {
-    input_id: Option<String>,
-    output_id: Option<String>,
-    virtual_routing: bool,
+fn mode_to_u8(m: OutputMode) -> u8 {
+    match m {
+        OutputMode::Muted => 0,
+        OutputMode::Enhanced => 1,
+        OutputMode::Converted => 2,
+    }
 }
 
-struct SharedState {
-    dsp_config: Mutex<DspConfig>,
-    telemetry: Mutex<LiveTelemetry>,
-    recorder: Mutex<Option<StudioWavRecorder>>,
-    mic_test_capture: Mutex<Option<MicTestBuffer>>,
-    last_mic_test_audio: Mutex<Vec<f32>>,
-    phrase_capture: Mutex<Option<Vec<f32>>>,
+fn u8_to_mode(v: u8) -> OutputMode {
+    match v {
+        1 => OutputMode::Enhanced,
+        2 => OutputMode::Converted,
+        _ => OutputMode::Muted,
+    }
+}
+
+struct ConvertedJob {
+    generation: u64,
+    samples_48k: Vec<f32>,
+}
+
+struct WavWriterHandle {
+    tx: SyncSender<[f32; RNNOISE_FRAME_SIZE]>,
+    join: JoinHandle<Result<(), String>>,
 }
 
 struct MicTestBuffer {
@@ -66,10 +81,71 @@ struct MicTestBuffer {
     playback_device_id: Option<String>,
 }
 
+struct SharedState {
+    dsp_config: Mutex<DspConfig>,
+    telemetry: Mutex<LiveTelemetry>,
+    output_mode: AtomicU8,
+    output_generation: AtomicU64,
+    applied_generation: AtomicU64,
+    converted_expected: AtomicBool,
+    recording_dropped_frames: AtomicU64,
+    recording_frames_written: AtomicU64,
+    wav_tx: Mutex<Option<SyncSender<[f32; RNNOISE_FRAME_SIZE]>>>,
+    mic_test_capture: Mutex<Option<MicTestBuffer>>,
+    last_mic_test_audio: Mutex<Vec<f32>>,
+    phrase_capture: Mutex<Option<Vec<f32>>>,
+}
+
+impl SharedState {
+    fn current_mode(&self) -> OutputMode {
+        u8_to_mode(self.output_mode.load(Ordering::Acquire))
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.output_generation.load(Ordering::Acquire)
+    }
+
+    fn advance_generation(&self, next_mode: OutputMode) -> u64 {
+        self.output_mode.store(mode_to_u8(next_mode), Ordering::Release);
+        self.converted_expected.store(false, Ordering::Release);
+        let next_gen = self.output_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.output_mode = next_mode;
+            t.output_generation = next_gen;
+            t.virtual_routing_enabled = next_mode != OutputMode::Muted;
+            if next_mode != OutputMode::Converted {
+                t.converted_playback_active = false;
+            }
+        }
+        next_gen
+    }
+}
+
+struct RenderCluster {
+    output_id: String,
+    stop: Arc<AtomicBool>,
+    converted_tx: SyncSender<ConvertedJob>,
+    render_handle: JoinHandle<()>,
+    feeder_handle: JoinHandle<()>,
+}
+
+impl RenderCluster {
+    fn shutdown(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        drop(self.converted_tx);
+        let _ = self.feeder_handle.join();
+        let _ = self.render_handle.join();
+    }
+}
+
 pub struct AudioEngine {
     shared: Arc<SharedState>,
-    stop_flag: Arc<AtomicBool>,
-    worker_threads: Vec<JoinHandle<()>>,
+    capture_stop: Arc<AtomicBool>,
+    capture_thread: Option<JoinHandle<()>>,
+    /// Shared handle so `capture_dsp_loop` pushes into the active render cluster's Enhanced ring.
+    enhanced_prod_slot: Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>,
+    render_cluster: Option<RenderCluster>,
+    wav_writer: Mutex<Option<WavWriterHandle>>,
 }
 
 impl AudioEngine {
@@ -80,13 +156,22 @@ impl AudioEngine {
             shared: Arc::new(SharedState {
                 dsp_config: Mutex::new(DspConfig::default()),
                 telemetry: Mutex::new(telemetry),
-                recorder: Mutex::new(None),
+                output_mode: AtomicU8::new(mode_to_u8(OutputMode::Muted)),
+                output_generation: AtomicU64::new(0),
+                applied_generation: AtomicU64::new(0),
+                converted_expected: AtomicBool::new(false),
+                recording_dropped_frames: AtomicU64::new(0),
+                recording_frames_written: AtomicU64::new(0),
+                wav_tx: Mutex::new(None),
                 mic_test_capture: Mutex::new(None),
                 last_mic_test_audio: Mutex::new(Vec::new()),
                 phrase_capture: Mutex::new(None),
             }),
-            stop_flag: Arc::new(AtomicBool::new(false)),
-            worker_threads: Vec::new(),
+            capture_stop: Arc::new(AtomicBool::new(false)),
+            capture_thread: None,
+            enhanced_prod_slot: Arc::new(Mutex::new(None)),
+            render_cluster: None,
+            wav_writer: Mutex::new(None),
         }
     }
 
@@ -99,7 +184,11 @@ impl AudioEngine {
     }
 
     pub fn get_telemetry(&self) -> LiveTelemetry {
-        self.shared.telemetry.lock().unwrap().clone()
+        let mut t = self.shared.telemetry.lock().unwrap().clone();
+        t.output_mode = self.shared.current_mode();
+        t.output_generation = self.shared.current_generation();
+        t.recording_dropped_frames = self.shared.recording_dropped_frames.load(Ordering::Relaxed);
+        t
     }
 
     pub fn start(
@@ -110,61 +199,206 @@ impl AudioEngine {
     ) -> Result<(), AudioError> {
         self.stop();
 
-        self.stop_flag.store(false, Ordering::SeqCst);
+        let normalized_out_id = output_id.filter(|s| !s.trim().is_empty());
+        if virtual_routing {
+            let target = normalized_out_id.as_deref().ok_or_else(|| {
+                AudioError::DeviceNotFound(
+                    "Select an explicit Virtual Microphone endpoint (e.g. VB-Cable) before enabling virtual routing.".into(),
+                )
+            })?;
+            // Validate explicit virtual render device exists (NEVER fall back to default speakers)
+            let _ = find_explicit_device(&Direction::Render, target)?;
+        }
+
+        let initial_mode = if virtual_routing {
+            OutputMode::Enhanced
+        } else {
+            OutputMode::Muted
+        };
+
+        self.capture_stop.store(false, Ordering::SeqCst);
+        let gen = self.shared.advance_generation(initial_mode);
         {
             let mut t = self.shared.telemetry.lock().unwrap();
             t.status = EngineStatus::Running;
             t.last_error = None;
+            t.last_playback_error = None;
             t.active_input_id = input_id.clone();
-            t.active_output_id = output_id.clone();
+            t.active_output_id = normalized_out_id.clone();
             t.virtual_routing_enabled = virtual_routing;
+            t.output_mode = initial_mode;
+            t.output_generation = gen;
             t.xrun_count = 0;
         }
 
-        let rb = HeapRb::<f32>::new(RINGBUF_CAPACITY_SAMPLES);
-        let (prod, cons) = rb.split();
-
-        let params = RunParams {
-            input_id,
-            output_id,
-            virtual_routing,
-        };
+        if let Some(out_id) = normalized_out_id {
+            if virtual_routing {
+                self.spawn_render_cluster(out_id)?;
+            }
+        }
 
         let shared_cap = Arc::clone(&self.shared);
-        let stop_cap = Arc::clone(&self.stop_flag);
-        let params_cap = params.clone();
+        let stop_cap = Arc::clone(&self.capture_stop);
+        let enh_slot = Arc::clone(&self.enhanced_prod_slot);
 
         let cap_handle = thread::Builder::new()
             .name("accentflow-capture-dsp".into())
             .spawn(move || {
-                capture_dsp_loop(shared_cap, stop_cap, params_cap, prod);
+                capture_dsp_loop(shared_cap, stop_cap, input_id, enh_slot);
             })
             .map_err(|e| AudioError::Wasapi(e.to_string()))?;
-        self.worker_threads.push(cap_handle);
+        self.capture_thread = Some(cap_handle);
 
-        if virtual_routing {
-            let shared_ren = Arc::clone(&self.shared);
-            let stop_ren = Arc::clone(&self.stop_flag);
-            let ren_handle = thread::Builder::new()
-                .name("accentflow-virtual-render".into())
-                .spawn(move || {
-                    virtual_render_loop(shared_ren, stop_ren, params, cons);
-                })
-                .map_err(|e| AudioError::Wasapi(e.to_string()))?;
-            self.worker_threads.push(ren_handle);
+        Ok(())
+    }
+
+    /// Exclusively switches the Virtual Microphone owner (`Muted`, `Enhanced`, or `Converted`),
+    /// incrementing the generation, flushing stale samples/FIFO, and acknowledging the new state.
+    pub fn set_output_mode(
+        &mut self,
+        mode: OutputMode,
+        output_id: Option<String>,
+    ) -> Result<(), AudioError> {
+        {
+            let t = self.shared.telemetry.lock().unwrap();
+            if t.status != EngineStatus::Running && t.status != EngineStatus::RecoveringHotPlug {
+                return Err(AudioError::NotRunning);
+            }
+        }
+
+        let requested_id = output_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.shared.telemetry.lock().unwrap().active_output_id.clone());
+
+        if mode != OutputMode::Muted {
+            let target_id = requested_id.as_deref().ok_or_else(|| {
+                AudioError::DeviceNotFound(
+                    "No explicit Virtual Microphone endpoint selected. Choose VB-Cable in Broadcast Mic first.".into(),
+                )
+            })?;
+            // Strict non-fallback lookup: never silently route to speakers!
+            let _ = find_explicit_device(&Direction::Render, target_id)?;
+
+            let needs_cluster = match &self.render_cluster {
+                Some(c) => c.output_id != target_id,
+                None => true,
+            };
+            if needs_cluster {
+                self.stop_render_cluster();
+                {
+                    let mut t = self.shared.telemetry.lock().unwrap();
+                    t.active_output_id = Some(target_id.to_string());
+                    t.last_playback_error = None;
+                }
+                self.spawn_render_cluster(target_id.to_string())?;
+            }
+        }
+
+        let new_gen = self.shared.advance_generation(mode);
+        {
+            let mut t = self.shared.telemetry.lock().unwrap();
+            if let Some(id) = requested_id {
+                t.active_output_id = Some(id);
+            }
+            t.last_playback_error = None;
+        }
+
+        // Wait briefly for render thread to apply & flush the new generation so old audio is guaranteed cleared
+        if self.render_cluster.is_some() {
+            let deadline = Instant::now() + Duration::from_millis(160);
+            while Instant::now() < deadline {
+                if self.shared.applied_generation.load(Ordering::Acquire) >= new_gen {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
         }
 
         Ok(())
     }
 
+    /// Immediately cancels pending/playing converted speech, increments generation, and flushes FIFO.
+    pub fn cancel_converted_playback(&self) {
+        let mode = self.shared.current_mode();
+        let new_gen = self.shared.advance_generation(mode);
+        let deadline = Instant::now() + Duration::from_millis(120);
+        if self.render_cluster.is_some() {
+            while Instant::now() < deadline {
+                if self.shared.applied_generation.load(Ordering::Acquire) >= new_gen {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+
+    fn spawn_render_cluster(&mut self, output_id: String) -> Result<(), AudioError> {
+        self.stop_render_cluster();
+
+        let enh_rb = HeapRb::<f32>::new(RINGBUF_CAPACITY_SAMPLES);
+        let (enh_prod, enh_cons) = enh_rb.split();
+        *self.enhanced_prod_slot.lock().unwrap() = Some(enh_prod);
+
+        let conv_rb = HeapRb::<f32>::new(CONVERTED_RINGBUF_CAPACITY_SAMPLES);
+        let (conv_prod, conv_cons) = conv_rb.split();
+
+        let (converted_tx, converted_rx) = mpsc::sync_channel::<ConvertedJob>(8);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let shared_ren = Arc::clone(&self.shared);
+        let stop_ren = Arc::clone(&stop);
+        let out_id_ren = output_id.clone();
+        let render_handle = thread::Builder::new()
+            .name("accentflow-virtual-render".into())
+            .spawn(move || {
+                virtual_render_loop(shared_ren, stop_ren, out_id_ren, enh_cons, conv_cons);
+            })
+            .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+
+        let shared_feed = Arc::clone(&self.shared);
+        let stop_feed = Arc::clone(&stop);
+        let feeder_handle = thread::Builder::new()
+            .name("accentflow-converted-feeder".into())
+            .spawn(move || {
+                converted_feeder_loop(shared_feed, stop_feed, converted_rx, conv_prod);
+            })
+            .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+
+        self.render_cluster = Some(RenderCluster {
+            output_id,
+            stop,
+            converted_tx,
+            render_handle,
+            feeder_handle,
+        });
+        Ok(())
+    }
+
+    fn stop_render_cluster(&mut self) {
+        *self.enhanced_prod_slot.lock().unwrap() = None;
+        if let Some(cluster) = self.render_cluster.take() {
+            cluster.shutdown();
+        }
+    }
+
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        for handle in self.worker_threads.drain(..) {
+        let _ = self.shared.advance_generation(OutputMode::Muted);
+        self.capture_stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
         }
+        self.stop_render_cluster();
         let _ = self.stop_recording();
+        *self.shared.phrase_capture.lock().unwrap() = None;
+
         let mut t = self.shared.telemetry.lock().unwrap();
         t.status = EngineStatus::Stopped;
+        t.output_mode = OutputMode::Muted;
+        t.virtual_routing_enabled = false;
+        t.converted_playback_active = false;
+        t.phrase_capturing = false;
+        t.phrase_capture_seconds = 0.0;
+        t.phrase_capture_capped = false;
         t.input_rms_db = -96.0;
         t.output_rms_db = -96.0;
         t.output_peak_db = -96.0;
@@ -181,24 +415,62 @@ impl AudioEngine {
                 return Err(AudioError::NotRunning);
             }
         }
+        // Stop any existing writer cleanly first
+        let _ = self.stop_recording();
+
         let rec = StudioWavRecorder::create(&output_path, CANONICAL_SAMPLE_RATE)
             .map_err(|e| AudioError::Recorder(e.to_string()))?;
-        *self.shared.recorder.lock().unwrap() = Some(rec);
+
+        let (tx, rx) = mpsc::sync_channel::<[f32; RNNOISE_FRAME_SIZE]>(WAV_WRITER_QUEUE_FRAMES);
+        self.shared.recording_dropped_frames.store(0, Ordering::Relaxed);
+        self.shared.recording_frames_written.store(0, Ordering::Relaxed);
+
+        let shared_w = Arc::clone(&self.shared);
+        let join = thread::Builder::new()
+            .name("accentflow-wav-writer".into())
+            .spawn(move || wav_writer_loop(rec, rx, shared_w))
+            .map_err(|e| AudioError::Recorder(e.to_string()))?;
+
+        *self.shared.wav_tx.lock().unwrap() = Some(tx.clone());
+        *self.wav_writer.lock().unwrap() = Some(WavWriterHandle { tx, join });
+
         let mut t = self.shared.telemetry.lock().unwrap();
         t.is_recording = true;
         t.recording_seconds = 0.0;
+        t.recording_dropped_frames = 0;
+        t.recording_error = None;
         t.last_recording_path = Some(output_path);
         Ok(())
     }
 
     pub fn stop_recording(&self) -> Result<Option<String>, AudioError> {
-        let rec_opt = self.shared.recorder.lock().unwrap().take();
-        if let Some(rec) = rec_opt {
-            rec.finalize()
-                .map_err(|e| AudioError::Recorder(e.to_string()))?;
+        // Drop channel sender from real-time capture loop first so writer drains cleanly
+        *self.shared.wav_tx.lock().unwrap() = None;
+        let handle = self.wav_writer.lock().unwrap().take();
+        let mut final_err: Option<String> = None;
+
+        if let Some(h) = handle {
+            drop(h.tx);
+            match h.join.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => final_err = Some(e),
+                Err(_) => final_err = Some("WAV writer thread panicked".into()),
+            }
         }
+
+        let dropped = self.shared.recording_dropped_frames.load(Ordering::Relaxed);
         let mut t = self.shared.telemetry.lock().unwrap();
         t.is_recording = false;
+        t.recording_dropped_frames = dropped;
+        if let Some(err) = final_err {
+            t.recording_error = Some(err.clone());
+            return Err(AudioError::Recorder(err));
+        }
+        if dropped > 0 {
+            t.recording_error = Some(format!(
+                "Recording completed with {dropped} dropped 10 ms frames due to disk stall."
+            ));
+        }
         Ok(t.last_recording_path.clone())
     }
 
@@ -238,7 +510,8 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Phase 3 Live Phrase Mode: start capturing clean 48 kHz broadcast speech into memory.
+    /// Phase 3 Live Phrase Mode: start capturing clean 48 kHz broadcast speech into a preallocated
+    /// 15-second buffer (zero reallocation on the real-time capture thread).
     pub fn start_phrase_capture(&self) -> Result<(), AudioError> {
         {
             let t = self.shared.telemetry.lock().unwrap();
@@ -246,11 +519,25 @@ impl AudioEngine {
                 return Err(AudioError::NotRunning);
             }
         }
-        *self.shared.phrase_capture.lock().unwrap() = Some(Vec::with_capacity(CANONICAL_SAMPLE_RATE as usize * 8));
+        *self.shared.phrase_capture.lock().unwrap() =
+            Some(Vec::with_capacity(MAX_PHRASE_CAPTURE_SAMPLES));
+        let mut t = self.shared.telemetry.lock().unwrap();
+        t.phrase_capturing = true;
+        t.phrase_capture_seconds = 0.0;
+        t.phrase_capture_capped = false;
         Ok(())
     }
 
-    /// Phase 3 Live Phrase Mode: stop capture and write the phrase to a WAV file for ASR.
+    /// Discard an in-progress phrase capture without writing or transmitting.
+    pub fn cancel_phrase_capture(&self) {
+        *self.shared.phrase_capture.lock().unwrap() = None;
+        let mut t = self.shared.telemetry.lock().unwrap();
+        t.phrase_capturing = false;
+        t.phrase_capture_seconds = 0.0;
+        t.phrase_capture_capped = false;
+    }
+
+    /// Phase 3 Live Phrase Mode: stop capture and write the phrase to a 48 kHz WAV file for ASR.
     pub fn stop_phrase_capture(&self, output_path: &str) -> Result<usize, AudioError> {
         let samples = self
             .shared
@@ -259,6 +546,12 @@ impl AudioEngine {
             .unwrap()
             .take()
             .unwrap_or_default();
+        {
+            let mut t = self.shared.telemetry.lock().unwrap();
+            t.phrase_capturing = false;
+            t.phrase_capture_seconds = samples.len() as f32 / CANONICAL_SAMPLE_RATE as f32;
+            t.phrase_capture_capped = samples.len() >= MAX_PHRASE_CAPTURE_SAMPLES;
+        }
         let mut rec = StudioWavRecorder::create(output_path, CANONICAL_SAMPLE_RATE)
             .map_err(|e| AudioError::Recorder(e.to_string()))?;
         rec.write_samples(&samples)
@@ -268,7 +561,8 @@ impl AudioEngine {
         Ok(samples.len())
     }
 
-    /// Phase 3: play a synthesized WAV file directly to speakers and/or the selected Virtual Mic.
+    /// Injects a synthesized WAV file into the exclusive Virtual Mic queue (ONLY when daemon
+    /// `OutputMode::Converted` owns a valid explicit virtual cable) and/or local speaker monitor.
     pub fn inject_audio_file(
         &self,
         wav_path: &str,
@@ -278,7 +572,7 @@ impl AudioEngine {
         let mut reader = hound::WavReader::open(wav_path)
             .map_err(|e| AudioError::Recorder(format!("Failed to open WAV {wav_path}: {e}")))?;
         let spec = reader.spec();
-        let samples: Vec<f32> = match spec.sample_format {
+        let raw_samples: Vec<f32> = match spec.sample_format {
             hound::SampleFormat::Float => reader.samples::<f32>().filter_map(Result::ok).collect(),
             hound::SampleFormat::Int => {
                 let scale = (1_i64 << (spec.bits_per_sample - 1)) as f32;
@@ -289,34 +583,90 @@ impl AudioEngine {
                     .collect()
             }
         };
-        if samples.is_empty() {
+        if raw_samples.is_empty() {
             return Ok(());
         }
 
+        let channels = spec.channels.max(1) as usize;
+        let mono: Vec<f32> = if channels == 1 {
+            raw_samples
+        } else {
+            raw_samples
+                .chunks(channels)
+                .map(|f| f.iter().copied().sum::<f32>() / channels as f32)
+                .collect()
+        };
         let sr = spec.sample_rate;
-        let virtual_out_id = self.shared.telemetry.lock().unwrap().active_output_id.clone();
 
         if route_to_virtual {
-            let s_clone = samples.clone();
-            let v_id = virtual_out_id;
-            thread::Builder::new()
-                .name("accentflow-inject-virtual".into())
-                .spawn(move || {
-                    let _ = wasapi::initialize_mta();
-                    let _ = play_pcm_at_rate(&s_clone, sr, v_id.as_deref());
+            let mode = self.shared.current_mode();
+            if mode != OutputMode::Converted {
+                let msg = format!(
+                    "Virtual cable is currently in {:?} mode. Switch Virtual Output Mode to 'Converted Accent' before routing converted speech (prevents dual-audio leak).",
+                    mode
+                );
+                self.shared.telemetry.lock().unwrap().last_playback_error = Some(msg.clone());
+                return Err(AudioError::RoutingConflict(msg));
+            }
+
+            let cluster = self.render_cluster.as_ref().ok_or_else(|| {
+                let msg = "Virtual render session is not active. Select a Virtual Cable and switch to Converted mode first.".to_string();
+                self.shared.telemetry.lock().unwrap().last_playback_error = Some(msg.clone());
+                AudioError::DeviceNotFound(msg)
+            })?;
+
+            // Re-verify explicit virtual endpoint exists before queuing (never fall back to speakers!)
+            find_explicit_device(&Direction::Render, &cluster.output_id).map_err(|e| {
+                self.shared.telemetry.lock().unwrap().last_playback_error = Some(e.to_string());
+                e
+            })?;
+
+            // Upsample to canonical 48 kHz using the flushed streaming resampler
+            let mut resampler = StreamingToCanonicalResampler::new(sr)
+                .map_err(AudioError::Resampler)?;
+            let mut samples_48k = Vec::with_capacity(
+                ((mono.len() as f64 * CANONICAL_SAMPLE_RATE as f64) / sr as f64).ceil() as usize
+                    + 512,
+            );
+            resampler
+                .push(&mono, &mut samples_48k)
+                .map_err(AudioError::Resampler)?;
+            resampler
+                .finish(&mut samples_48k)
+                .map_err(AudioError::Resampler)?;
+
+            let generation = self.shared.current_generation();
+            cluster
+                .converted_tx
+                .try_send(ConvertedJob {
+                    generation,
+                    samples_48k,
                 })
-                .ok();
+                .map_err(|e| {
+                    let msg = format!("Converted playback queue busy/closed: {e}");
+                    self.shared.telemetry.lock().unwrap().last_playback_error = Some(msg.clone());
+                    AudioError::Wasapi(msg)
+                })?;
+
+            self.shared.telemetry.lock().unwrap().last_playback_error = None;
         }
 
         if preview_on_speakers {
-            let s_clone = samples;
+            let shared_preview = Arc::clone(&self.shared);
+            let s_clone = mono;
             thread::Builder::new()
                 .name("accentflow-inject-preview".into())
                 .spawn(move || {
                     let _ = wasapi::initialize_mta();
-                    let _ = play_pcm_at_rate(&s_clone, sr, None);
+                    if let Err(err) = play_pcm_on_default_speakers(&s_clone, sr) {
+                        tracing::warn!("Local speaker preview failed: {err}");
+                        if let Ok(mut t) = shared_preview.telemetry.lock() {
+                            t.last_playback_error =
+                                Some(format!("Local speaker preview failed: {err}"));
+                        }
+                    }
                 })
-                .ok();
+                .map_err(|e| AudioError::Wasapi(format!("Failed to spawn speaker preview: {e}")))?;
         }
 
         Ok(())
@@ -329,33 +679,118 @@ impl Drop for AudioEngine {
     }
 }
 
-fn find_device(direction: &Direction, id: Option<&str>) -> Result<Device, AudioError> {
-    if let Some(target_id) = id {
-        let col =
-            DeviceCollection::new(direction).map_err(|e| AudioError::Wasapi(e.to_string()))?;
-        for dev in (&col).into_iter().flatten() {
-            if dev.get_id().ok().as_deref() == Some(target_id) {
-                return Ok(dev);
-            }
+/// Strict explicit device lookup used for ALL virtual microphone routing.
+/// NEVER falls back to the system default endpoint.
+fn find_explicit_device(direction: &Direction, target_id: &str) -> Result<Device, AudioError> {
+    if target_id.trim().is_empty() {
+        return Err(AudioError::DeviceNotFound(
+            "Empty virtual output device ID".into(),
+        ));
+    }
+    let col = DeviceCollection::new(direction).map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    for dev in (&col).into_iter().flatten() {
+        if dev.get_id().ok().as_deref() == Some(target_id) {
+            return Ok(dev);
         }
+    }
+    Err(AudioError::DeviceNotFound(format!(
+        "Device '{target_id}' is missing or disconnected (refusing fallback to default speakers)"
+    )))
+}
+
+/// Device lookup for capture microphone or local headphone/speaker preview where system default is valid.
+fn find_default_or_explicit_device(
+    direction: &Direction,
+    id: Option<&str>,
+) -> Result<Device, AudioError> {
+    if let Some(target_id) = id.filter(|s| !s.trim().is_empty()) {
+        return find_explicit_device(direction, target_id);
     }
     get_default_device(direction).map_err(|e| AudioError::Wasapi(e.to_string()))
 }
 
-fn capture_dsp_loop<P: Producer<Item = f32>>(
+fn wav_writer_loop(
+    mut rec: StudioWavRecorder,
+    rx: mpsc::Receiver<[f32; RNNOISE_FRAME_SIZE]>,
+    shared: Arc<SharedState>,
+) -> Result<(), String> {
+    let mut frames_written: u64 = 0;
+    while let Ok(frame) = rx.recv() {
+        if let Err(e) = rec.write_samples(&frame) {
+            let msg = format!("WAV disk write failed: {e}");
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.recording_error = Some(msg.clone());
+            }
+            return Err(msg);
+        }
+        frames_written += 1;
+        shared
+            .recording_frames_written
+            .store(frames_written, Ordering::Relaxed);
+    }
+    rec.finalize().map_err(|e| format!("WAV finalize failed: {e}"))
+}
+
+fn converted_feeder_loop(
     shared: Arc<SharedState>,
     stop: Arc<AtomicBool>,
-    params: RunParams,
-    mut ring_prod: P,
+    rx: mpsc::Receiver<ConvertedJob>,
+    mut conv_prod: ringbuf::HeapProd<f32>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        let job = match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(j) => j,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        if job.generation != shared.current_generation()
+            || shared.current_mode() != OutputMode::Converted
+        {
+            continue;
+        }
+
+        shared.converted_expected.store(true, Ordering::Release);
+        let mut cursor = 0usize;
+        while cursor < job.samples_48k.len() && !stop.load(Ordering::Relaxed) {
+            if job.generation != shared.current_generation()
+                || shared.current_mode() != OutputMode::Converted
+            {
+                break;
+            }
+            let end = (cursor + RNNOISE_FRAME_SIZE).min(job.samples_48k.len());
+            let pushed = conv_prod.push_slice(&job.samples_48k[cursor..end]);
+            if pushed > 0 {
+                cursor += pushed;
+            } else {
+                // Explicit backpressure: wait for the render thread to drain the ring without dropping samples
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        shared.converted_expected.store(false, Ordering::Release);
+    }
+    shared.converted_expected.store(false, Ordering::Release);
+}
+
+fn capture_dsp_loop(
+    shared: Arc<SharedState>,
+    stop: Arc<AtomicBool>,
+    input_id: Option<String>,
+    enhanced_prod_slot: Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>,
 ) {
     let _ = wasapi::initialize_mta();
     let mut dsp = BroadcastDspChain::new(shared.dsp_config.lock().unwrap().clone());
 
     while !stop.load(Ordering::Relaxed) {
-        // Enter MMCSS "Pro Audio" for this capture session (reverted automatically on drop/reconnect)
         let _mmcss = MmcssGuard::enter_pro_audio();
 
-        if let Err(err) = run_capture_session(&shared, &stop, &params, &mut dsp, &mut ring_prod) {
+        if let Err(err) = run_capture_session(
+            &shared,
+            &stop,
+            input_id.as_deref(),
+            &mut dsp,
+            &enhanced_prod_slot,
+        ) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -365,27 +800,24 @@ fn capture_dsp_loop<P: Producer<Item = f32>>(
                 t.status = EngineStatus::RecoveringHotPlug;
                 t.last_error = Some(err.to_string());
             }
-            // Drop MMCSS & COM cleanly, wait 400 ms before reconnect attempt
             drop(_mmcss);
             thread::sleep(Duration::from_millis(400));
         }
     }
 }
 
-fn run_capture_session<P: Producer<Item = f32>>(
+fn run_capture_session(
     shared: &Arc<SharedState>,
     stop: &Arc<AtomicBool>,
-    params: &RunParams,
+    input_id: Option<&str>,
     dsp: &mut BroadcastDspChain,
-    ring_prod: &mut P,
+    enhanced_prod_slot: &Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>,
 ) -> Result<(), AudioError> {
-    let device = find_device(&Direction::Capture, params.input_id.as_deref())?;
+    let device = find_default_or_explicit_device(&Direction::Capture, input_id)?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
 
-    // CRITICAL v3.0 RULE: Always open Shared Mode at the device's exact native GetMixFormat()
-    // (IAudioClient3 / InitializeSharedAudioStream does NOT support AUTOCONVERTPCM).
     let mix_format = audio_client
         .get_mixformat()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
@@ -399,7 +831,6 @@ fn run_capture_session<P: Producer<Item = f32>>(
         .get_periods()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
 
-    // Initialize event-driven Shared Mode at native format (10 ms default period matches 480-sample RNNoise).
     audio_client
         .initialize_client(
             &mix_format,
@@ -419,7 +850,6 @@ fn run_capture_session<P: Producer<Item = f32>>(
 
     let capture_latency_ms = (def_period as f32 / 10_000.0).max(10.0);
 
-    // Conditional band-limited Sinc input resampler ONLY when capture rate != 48,000 Hz
     let input_resampler_active = native_sr != CANONICAL_SAMPLE_RATE;
     let resampler_chunk_in = ((native_sr as f64 * 0.010).round() as usize).max(64);
     let mut input_resampler = if input_resampler_active {
@@ -468,7 +898,6 @@ fn run_capture_session<P: Producer<Item = f32>>(
             .read_from_device_to_deque(&mut raw_bytes)
             .map_err(|e| AudioError::Wasapi(e.to_string()))?;
 
-        // Convert raw WASAPI bytes -> normalized mono f32 at native_sr
         while raw_bytes.len() >= block_align {
             let mut sum = 0.0_f32;
             let bytes_per_sample = (bits_per_sample / 8).max(1) as usize;
@@ -486,7 +915,6 @@ fn run_capture_session<P: Producer<Item = f32>>(
             }
         }
 
-        // Run conditional Sinc resampler (only when native_sr != 48_000)
         if let Some(ref mut resampler) = input_resampler {
             while native_mono_fifo.len() >= resampler_chunk_in {
                 for i in 0..resampler_chunk_in {
@@ -502,12 +930,10 @@ fn run_capture_session<P: Producer<Item = f32>>(
             }
         }
 
-        // Refresh DSP config if user changed sliders/presets
         if let Ok(cfg) = shared.dsp_config.try_lock() {
             dsp.update_config(cfg.clone());
         }
 
-        // Process exact 480-sample (10 ms) frames through the pure-Rust Broadcast DSP chain
         while canonical_48k_fifo.len() >= RNNOISE_FRAME_SIZE {
             for s in &mut frame_480 {
                 *s = canonical_48k_fifo.pop_front().unwrap_or(0.0);
@@ -515,32 +941,49 @@ fn run_capture_session<P: Producer<Item = f32>>(
 
             let metrics = dsp.process_frame_480(&mut frame_480);
 
-            // Push to lock-free SPSC ringbuf for Virtual Mic render thread (if routing active)
-            if params.virtual_routing {
-                let pushed = ring_prod.push_slice(&frame_480);
-                if pushed < RNNOISE_FRAME_SIZE {
-                    if let Ok(mut t) = shared.telemetry.try_lock() {
-                        t.xrun_count += 1;
+            // ONLY push cleaned microphone frames to the Enhanced SPSC ring when OutputMode::Enhanced
+            // is the exclusive owner of the virtual cable!
+            let current_mode = shared.current_mode();
+            if current_mode == OutputMode::Enhanced {
+                if let Ok(mut guard) = enhanced_prod_slot.try_lock() {
+                    if let Some(ref mut ring_prod) = *guard {
+                        let pushed = ring_prod.push_slice(&frame_480);
+                        if pushed < RNNOISE_FRAME_SIZE {
+                            if let Ok(mut t) = shared.telemetry.try_lock() {
+                                t.xrun_count += 1;
+                            }
+                        }
                     }
                 }
             }
 
-            // Write to Studio WAV recorder if active
-            let mut rec_secs = None;
-            if let Ok(mut rec_guard) = shared.recorder.try_lock() {
-                if let Some(ref mut rec) = *rec_guard {
-                    if rec.write_samples(&frame_480).is_ok() {
-                        rec_secs = Some(rec.duration_secs());
+            // Offload Studio WAV writes to bounded writer thread (zero disk I/O in RT DSP loop!)
+            if let Ok(tx_guard) = shared.wav_tx.try_lock() {
+                if let Some(ref tx) = *tx_guard {
+                    match tx.try_send(frame_480) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            shared
+                                .recording_dropped_frames
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(TrySendError::Disconnected(_)) => {}
                     }
                 }
             }
 
-            // Capture Live Phrase Push-to-Talk speech if active (capped at 15 seconds)
+            // Capture Live Phrase Push-to-Talk speech into preallocated 15 s buffer
+            let mut phrase_secs_opt: Option<(f32, bool)> = None;
             if let Ok(mut phrase_guard) = shared.phrase_capture.try_lock() {
                 if let Some(ref mut buf) = *phrase_guard {
-                    if buf.len() < (CANONICAL_SAMPLE_RATE as usize * 15) {
-                        buf.extend_from_slice(&frame_480);
+                    let remaining = MAX_PHRASE_CAPTURE_SAMPLES.saturating_sub(buf.len());
+                    let take = remaining.min(RNNOISE_FRAME_SIZE);
+                    if take > 0 {
+                        buf.extend_from_slice(&frame_480[..take]);
                     }
+                    let secs = buf.len() as f32 / CANONICAL_SAMPLE_RATE as f32;
+                    let capped = buf.len() >= MAX_PHRASE_CAPTURE_SAMPLES;
+                    phrase_secs_opt = Some((secs, capped));
                 }
             }
 
@@ -566,7 +1009,6 @@ fn run_capture_session<P: Producer<Item = f32>>(
                 spawn_test_playback(Arc::clone(shared), samples, playback_id);
             }
 
-            // Update live telemetry at ~30 Hz (smooth 60 fps interpolation in UI, minimal lock traffic)
             if last_telemetry_push.elapsed() >= Duration::from_millis(33) {
                 last_telemetry_push = Instant::now();
                 if let Ok(mut t) = shared.telemetry.try_lock() {
@@ -578,22 +1020,32 @@ fn run_capture_session<P: Producer<Item = f32>>(
                     t.gain_reduction_db = metrics.gain_reduction_db;
                     t.waveform = dsp.waveform_snapshot();
 
-                    // Truthful Architecture v3.0 local latency estimate
+                    // Estimated local DSP + WASAPI buffer latency budget (not an acoustic loopback measurement)
                     let rnnoise_ms = if dsp.config().rnnoise_enabled {
                         17.5
                     } else {
                         0.0
                     };
                     let input_resamp_ms = if input_resampler_active { 2.0 } else { 0.0 };
-                    let base_local = 4.0 + capture_latency_ms.max(10.0) + rnnoise_ms + input_resamp_ms;
-                    t.estimated_local_latency_ms = if params.virtual_routing {
+                    let base_local =
+                        4.0 + capture_latency_ms.max(10.0) + rnnoise_ms + input_resamp_ms;
+                    t.estimated_local_latency_ms = if current_mode == OutputMode::Enhanced {
                         base_local + 15.5 + t.wasapi_render_latency_ms.max(10.0)
                     } else {
                         base_local
                     };
 
-                    if let Some(secs) = rec_secs {
-                        t.recording_seconds = secs;
+                    let written = shared.recording_frames_written.load(Ordering::Relaxed);
+                    if t.is_recording {
+                        t.recording_seconds =
+                            (written * RNNOISE_FRAME_SIZE as u64) as f32 / CANONICAL_SAMPLE_RATE as f32;
+                        t.recording_dropped_frames =
+                            shared.recording_dropped_frames.load(Ordering::Relaxed);
+                    }
+                    if let Some((secs, capped)) = phrase_secs_opt {
+                        t.phrase_capturing = true;
+                        t.phrase_capture_seconds = secs;
+                        t.phrase_capture_capped = capped;
                     }
                     if let Some(prog) = test_progress {
                         t.mic_test_progress = prog;
@@ -607,35 +1059,54 @@ fn run_capture_session<P: Producer<Item = f32>>(
     Ok(())
 }
 
-/// Virtual Microphone Render Thread with Closed-Loop PI DLL + `rubato::FastFixedOut` Cubic Poly ASRC.
-fn virtual_render_loop<C: Consumer<Item = f32>>(
+/// Exclusive Virtual Microphone Render Thread backed by `ExclusiveOutputMixer`.
+/// Never falls back to default speakers if the selected virtual cable disappears.
+fn virtual_render_loop(
     shared: Arc<SharedState>,
     stop: Arc<AtomicBool>,
-    params: RunParams,
-    mut ring_cons: C,
+    output_id: String,
+    mut enh_cons: ringbuf::HeapCons<f32>,
+    mut conv_cons: ringbuf::HeapCons<f32>,
 ) {
     let _ = wasapi::initialize_mta();
 
     while !stop.load(Ordering::Relaxed) {
         let _mmcss = MmcssGuard::enter_pro_audio();
-        if let Err(err) = run_render_session(&shared, &stop, &params, &mut ring_cons) {
+        if let Err(err) = run_render_session(
+            &shared,
+            &stop,
+            &output_id,
+            &mut enh_cons,
+            &mut conv_cons,
+        ) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            tracing::warn!("WASAPI virtual render interrupted ({err}); retrying in 500 ms");
+            tracing::warn!("WASAPI virtual render lost ({err}); flushing & reporting error");
+            // Advance generation on device loss so stale queued converted audio cannot replay on reconnect
+            let _ = shared.advance_generation(shared.current_mode());
+            {
+                let mut t = shared.telemetry.lock().unwrap();
+                t.last_playback_error = Some(format!(
+                    "Virtual cable disconnected ({err}). Audio paused — refusing speaker fallback."
+                ));
+                t.converted_playback_active = false;
+            }
             drop(_mmcss);
             thread::sleep(Duration::from_millis(500));
         }
     }
 }
 
-fn run_render_session<C: Consumer<Item = f32>>(
+fn run_render_session(
     shared: &Arc<SharedState>,
     stop: &Arc<AtomicBool>,
-    params: &RunParams,
-    ring_cons: &mut C,
+    output_id: &str,
+    enh_cons: &mut ringbuf::HeapCons<f32>,
+    conv_cons: &mut ringbuf::HeapCons<f32>,
 ) -> Result<(), AudioError> {
-    let device = find_device(&Direction::Render, params.output_id.as_deref())?;
+    // STRICT explicit lookup — NEVER fall back to default speakers!
+    let device = find_explicit_device(&Direction::Render, output_id)?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
@@ -651,7 +1122,6 @@ fn run_render_session<C: Consumer<Item = f32>>(
         .get_periods()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
 
-    // Open Virtual Mic in Shared Mode (NEVER Exclusive Mode — Discord/Zoom must share it!)
     audio_client
         .initialize_client(
             &mix_format,
@@ -677,35 +1147,33 @@ fn run_render_session<C: Consumer<Item = f32>>(
         let mut t = shared.telemetry.lock().unwrap();
         t.render_sample_rate = render_sr;
         t.wasapi_render_latency_ms = render_latency_ms;
+        t.last_playback_error = None;
     }
 
-    // Fixed-output Cubic Polynomial ASRC (locks output block size to WASAPI render period, <0.5 ms delay)
-    let nominal_ratio = render_sr as f64 / CANONICAL_SAMPLE_RATE as f64;
-    let out_chunk = ((render_sr as f64 * 0.010).round() as usize).max(64);
-    let mut asrc = FastFixedOut::<f32>::new(
-        nominal_ratio,
-        1.01,
-        PolynomialDegree::Cubic,
-        out_chunk,
-        1,
-    )
-    .map_err(|e| AudioError::Resampler(e.to_string()))?;
+    let mut mixer = ExclusiveOutputMixer::new(render_sr).map_err(AudioError::Resampler)?;
+    let init_mode = shared.current_mode();
+    let init_gen = shared.current_generation();
+    mixer.flush_all(enh_cons, conv_cons, init_mode, init_gen);
+    shared
+        .applied_generation
+        .store(mixer.applied_generation(), Ordering::Release);
 
     audio_client
         .start_stream()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
 
-    // PI Delay-Locked Loop state
-    let mut ewma_fill: f64 = TARGET_FILL_SAMPLES as f64;
-    let mut integral_err: f64 = 0.0;
-    let mut current_rel_ratio: f64 = 1.0;
-    let mut in_scratch = vec![vec![0.0_f32; asrc.input_frames_max()]];
-    let mut out_mono_fifo: VecDeque<f32> = VecDeque::with_capacity(4096);
+    let mut rendered_mono: Vec<f32> = Vec::with_capacity(buffer_frames.max(1024));
     let mut render_bytes: Vec<u8> = Vec::with_capacity(buffer_frames * channels * 4);
-    let mut fade_in_remaining: usize = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        if event_handle.wait_for_event(250).is_err() {
+        if event_handle.wait_for_event(100).is_err() {
+            // Still acknowledge generation changes promptly even if WASAPI event timed out
+            let mode = shared.current_mode();
+            let gen = shared.current_generation();
+            if gen != mixer.applied_generation() {
+                mixer.flush_all(enh_cons, conv_cons, mode, gen);
+                shared.applied_generation.store(gen, Ordering::Release);
+            }
             continue;
         }
 
@@ -715,69 +1183,33 @@ fn run_render_session<C: Consumer<Item = f32>>(
             continue;
         }
 
-        while out_mono_fifo.len() < frames_needed {
-            let fill = ring_cons.occupied_len();
-            // Smooth ring-buffer fill level & compute PI drift correction
-            ewma_fill = 0.96 * ewma_fill + 0.04 * (fill as f64);
-            let err_norm = (ewma_fill - TARGET_FILL_SAMPLES as f64) / TARGET_FILL_SAMPLES as f64;
-            integral_err = (integral_err + err_norm * 1e-5).clamp(-MAX_ASRC_RATIO_DELTA, MAX_ASRC_RATIO_DELTA);
-            // Positive err (buffer too full) -> consume slightly faster -> slightly lower resample ratio
-            let desired_delta = (-err_norm * 0.0008 - integral_err)
-                .clamp(-MAX_ASRC_RATIO_DELTA, MAX_ASRC_RATIO_DELTA);
-            let desired_rel = 1.0 + desired_delta;
-            let step = (desired_rel - current_rel_ratio)
-                .clamp(-MAX_ASRC_SLEW_PER_FRAME, MAX_ASRC_SLEW_PER_FRAME);
-            current_rel_ratio += step;
-            let _ = asrc.set_resample_ratio_relative(current_rel_ratio, true);
+        let mode = shared.current_mode();
+        let gen = shared.current_generation();
+        let conv_expected = shared.converted_expected.load(Ordering::Acquire);
 
-            let needed_in = asrc.input_frames_next();
-            if in_scratch[0].len() < needed_in {
-                in_scratch[0].resize(needed_in, 0.0);
-            }
+        let step = mixer.render_frames(
+            mode,
+            gen,
+            conv_expected,
+            enh_cons,
+            conv_cons,
+            frames_needed,
+            &mut rendered_mono,
+        );
+        shared
+            .applied_generation
+            .store(mixer.applied_generation(), Ordering::Release);
 
-            let popped = ring_cons.pop_slice(&mut in_scratch[0][..needed_in]);
-            if popped < needed_in {
-                // Xrun protection: zero-pad remainder and schedule 5 ms raised-cosine fade-in
-                for s in &mut in_scratch[0][popped..needed_in] {
-                    *s = 0.0;
-                }
-                fade_in_remaining = XRUN_FADE_SAMPLES;
-                if let Ok(mut t) = shared.telemetry.try_lock() {
-                    t.xrun_count += 1;
-                }
-            }
-
-            let in_slice = [&in_scratch[0][..needed_in]];
-            if let Ok(out) = asrc.process(&in_slice, None) {
-                if let Some(ch0) = out.first() {
-                    for &raw in ch0 {
-                        let sample = if fade_in_remaining > 0 {
-                            let idx = XRUN_FADE_SAMPLES - fade_in_remaining;
-                            fade_in_remaining -= 1;
-                            let w = 0.5
-                                * (1.0
-                                    - (std::f32::consts::PI * idx as f32
-                                        / XRUN_FADE_SAMPLES as f32)
-                                        .cos());
-                            raw * w
-                        } else {
-                            raw
-                        };
-                        out_mono_fifo.push_back(sample);
-                    }
-                }
-            }
-
-            if let Ok(mut t) = shared.telemetry.try_lock() {
-                t.ringbuf_fill_ms = fill as f32 / (CANONICAL_SAMPLE_RATE as f32 / 1000.0);
-                t.asrc_ppm_offset = ((current_rel_ratio - 1.0) * 1_000_000.0) as f32;
-            }
+        if let Ok(mut t) = shared.telemetry.try_lock() {
+            t.ringbuf_fill_ms = step.ringbuf_fill_ms;
+            t.asrc_ppm_offset = step.asrc_ppm_offset;
+            t.xrun_count += step.xruns_added;
+            t.converted_playback_active = step.converted_active;
         }
 
         render_bytes.clear();
         let bytes_per_sample = (bits_per_sample / 8).max(1) as usize;
-        for _ in 0..frames_needed {
-            let s = out_mono_fifo.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+        for &s in &rendered_mono {
             for _ in 0..channels {
                 encode_sample(&mut render_bytes, s, bytes_per_sample, is_float);
             }
@@ -825,17 +1257,23 @@ fn play_samples_once(
     samples_48k: &[f32],
     playback_device_id: Option<&str>,
 ) -> Result<(), AudioError> {
-    let device = find_device(&Direction::Render, playback_device_id)?;
+    let device = find_default_or_explicit_device(&Direction::Render, playback_device_id)?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
 
-    let wave_format = WaveFormat::new(32, 32, &SampleType::Float, CANONICAL_SAMPLE_RATE as usize, 1, None);
+    let wave_format = WaveFormat::new(
+        32,
+        32,
+        &SampleType::Float,
+        CANONICAL_SAMPLE_RATE as usize,
+        1,
+        None,
+    );
     let (def_period, _) = audio_client
         .get_periods()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
 
-    // Standard InitializeClient with autoconvert=true is valid here for one-shot test playback
     audio_client
         .initialize_client(
             &wave_format,
@@ -891,12 +1329,10 @@ fn play_samples_once(
     Ok(())
 }
 
-fn play_pcm_at_rate(
-    samples: &[f32],
-    sample_rate: u32,
-    device_id: Option<&str>,
-) -> Result<(), AudioError> {
-    let device = find_device(&Direction::Render, device_id)?;
+/// Local speaker/headphone monitor preview ONLY (never used for virtual cable routing).
+fn play_pcm_on_default_speakers(samples: &[f32], sample_rate: u32) -> Result<(), AudioError> {
+    let device = get_default_device(&Direction::Render)
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
@@ -1022,5 +1458,43 @@ fn encode_sample(out: &mut Vec<u8>, sample: f32, width: usize, is_float: bool) {
                 out.push(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_virtual_device_lookup_rejects_missing_or_empty_id() {
+        let _ = wasapi::initialize_mta();
+        assert!(find_explicit_device(&Direction::Render, "").is_err());
+        assert!(find_explicit_device(&Direction::Render, "nonexistent-cable-id-12345").is_err());
+    }
+
+    #[test]
+    fn inject_audio_rejects_virtual_route_when_not_in_converted_mode() {
+        let eng = AudioEngine::new();
+        let tmp = std::env::temp_dir().join("accentflow-reject-test.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 24_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(&tmp, spec).unwrap();
+        for _ in 0..240 {
+            w.write_sample(0.1_f32).unwrap();
+        }
+        w.finalize().unwrap();
+
+        let err = eng
+            .inject_audio_file(&tmp.to_string_lossy(), true, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, AudioError::RoutingConflict(_)),
+            "expected RoutingConflict, got {err:?}"
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }

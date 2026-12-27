@@ -10,10 +10,12 @@ import type {
   LivePhraseResult,
   LiveTelemetry,
   ModelPackStatus,
+  OutputMode,
   StudioDubResult,
   StudioTranscript,
   TranscriptSegment,
   TranscriptionProgressEvent,
+  VideoOverrunPolicy,
 } from "./types";
 
 export const isTauriRuntime = (): boolean =>
@@ -37,6 +39,9 @@ export const daemonApi = {
       virtualRouting,
     }),
   stopEngine: () => invoke<LiveTelemetry>("stop_engine"),
+  setOutputMode: (mode: OutputMode, outputId: string | null) =>
+    invoke<LiveTelemetry>("set_output_mode", { mode, outputId }),
+  cancelConvertedPlayback: () => invoke<LiveTelemetry>("cancel_converted_playback"),
   startStudioRecording: () => invoke<LiveTelemetry>("start_studio_recording"),
   stopStudioRecording: () => invoke<LiveTelemetry>("stop_studio_recording"),
   runMicTest: (durationSecs: number, playbackDeviceId: string | null) =>
@@ -65,6 +70,8 @@ export const daemonApi = {
   ): Promise<UnlistenFn> =>
     listen<TranscriptionProgressEvent>("transcription-progress", (e) => cb(e.payload)),
   // Phase 3 Studio Dubbing & Live Phrase 1-2s commands
+  previewNormalizedSegments: (texts: string[], glossary: [string, string][]) =>
+    invoke<string[]>("preview_normalized_segments", { texts, glossary }),
   dubAndExportStudio: (
     segments: TranscriptSegment[],
     voiceId: string,
@@ -73,7 +80,8 @@ export const daemonApi = {
     originalMediaPath: string | null,
     minDurationSec: number,
     keepMusic: boolean,
-    watermarkEnabled: boolean
+    watermarkEnabled: boolean,
+    videoOverrunPolicy: VideoOverrunPolicy = "reject"
   ) =>
     invoke<StudioDubResult | null>("dub_and_export_studio", {
       segments,
@@ -84,6 +92,7 @@ export const daemonApi = {
       minDurationSec,
       keepMusic,
       watermarkEnabled,
+      videoOverrunPolicy,
     }),
   onDubProgress: (cb: (ev: DubProgressEvent) => void): Promise<UnlistenFn> =>
     listen<DubProgressEvent>("dub-progress", (e) => cb(e.payload)),
@@ -101,6 +110,7 @@ export const daemonApi = {
   unloadLivePhrase: () => invoke<boolean>("unload_live_phrase"),
   isLivePhraseWarm: () => invoke<boolean>("is_live_phrase_warm"),
   livePhrasePttStart: () => invoke<void>("live_phrase_ptt_start"),
+  livePhrasePttCancel: () => invoke<void>("live_phrase_ptt_cancel"),
   livePhrasePttStop: (
     voiceId: string,
     glossary: [string, string][],

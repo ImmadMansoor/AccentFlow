@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use accentflow_ai::audioseal::{apply_residual_watermark_48k, detect_watermark_48k};
+use accentflow_ai::audioseal::{apply_residual_watermark_48k, detect_watermark_windowed_48k};
 use accentflow_ai::dubbing::write_wav_file;
 use accentflow_ai::models::{default_models_dir, download_audioseal_addon};
 use accentflow_ai::runtime::ensure_ort_initialized;
@@ -32,12 +32,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "\n=== QA GATE #4: AudioSeal 16 kHz Residual Watermark on 48 kHz British Dub ==="
     );
-    let pre = detect_watermark_48k(&env, &models_dir, &audio_48k)?;
+    let pre = detect_watermark_windowed_48k(&env, &models_dir, &audio_48k)?;
     println!(
-        "Before watermark: mean_prob={:.3}, frames>0.5={:.1}%, detected={}",
-        pre.mean_probability,
-        pre.frames_over_half_ratio * 100.0,
-        pre.detected
+        "Before watermark: windows={}, any_detected={}, all_detected={}",
+        pre.windows.len(),
+        pre.any_window_detected,
+        pre.all_windows_detected
     );
 
     let t0 = std::time::Instant::now();
@@ -47,21 +47,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_wav = PathBuf::from("recordings/smoke-dubbed-british-watermarked.wav");
     write_wav_file(&out_wav, &watermarked_48k, CANONICAL_SAMPLE_RATE)?;
 
-    let post = detect_watermark_48k(&env, &models_dir, &watermarked_48k)?;
+    let post = detect_watermark_windowed_48k(&env, &models_dir, &watermarked_48k)?;
+    for w in &post.windows {
+        println!(
+            "  Window #{} ({:.1}s–{:.1}s): mean_prob={:.3}, frames>0.5={:.1}%, detected={}, bits={}/16",
+            w.window_index,
+            w.start_sec,
+            w.end_sec,
+            w.report.mean_probability,
+            w.report.frames_over_half_ratio * 100.0,
+            w.report.detected,
+            w.report.matching_bits
+        );
+    }
     println!(
-        "After 16kHz->48kHz residual watermark (embedded in {}ms): mean_prob={:.3}, frames>0.5={:.1}%, detected={}, bits_matched={}/16",
-        embed_ms,
-        post.mean_probability,
-        post.frames_over_half_ratio * 100.0,
-        post.detected,
-        post.matching_bits
+        "After 16kHz->48kHz residual watermark (embedded in {}ms): all_windows_detected={}, min_bits={}/16",
+        embed_ms, post.all_windows_detected, post.min_matching_bits
     );
 
-    assert!(post.detected, "QA Gate #4 FAILED: Watermark not detected post-48kHz sum!");
     assert!(
-        post.matching_bits >= 14,
+        post.all_windows_detected,
+        "QA Gate #4 FAILED: Watermark not detected across all windows!"
+    );
+    assert!(
+        post.min_matching_bits >= 14,
         "QA Gate #4 FAILED: Too few signature bits recovered ({}/16)",
-        post.matching_bits
+        post.min_matching_bits
     );
     println!("QA GATE #4 PASSED: 48 kHz full-bandwidth studio air preserved + watermark verified!");
     Ok(())

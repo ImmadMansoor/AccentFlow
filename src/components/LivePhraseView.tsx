@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRightLeft,
   CheckCircle2,
   Clock,
   Download,
@@ -12,16 +13,35 @@ import {
   Radio,
   ShieldCheck,
   Volume2,
+  VolumeX,
 } from "lucide-react";
 import { daemonApi, isTauriRuntime } from "../api";
 import {
   AUDITED_VOICES,
   type DownloadProgressEvent,
   type LivePhraseResult,
+  type LiveTelemetry,
   type ModelPackStatus,
+  type OutputMode,
 } from "../types";
 
-export const LivePhraseView: React.FC = () => {
+interface Props {
+  telemetry: LiveTelemetry;
+  selectedOutputId: string;
+  onSetOutputMode: (mode: OutputMode, outputId?: string | null) => Promise<void>;
+  onCancelPlayback: () => Promise<void>;
+}
+
+type PttPhase = "idle" | "starting" | "recording" | "finishing";
+
+const MAX_PHRASE_SECS = 15;
+
+export const LivePhraseView: React.FC<Props> = ({
+  telemetry,
+  selectedOutputId,
+  onSetOutputMode,
+  onCancelPlayback,
+}) => {
   const [accentFilter, setAccentFilter] = useState<"en-GB" | "en-US">("en-GB");
   const [selectedVoice, setSelectedVoice] = useState<string>("stuart_bell");
   const [routeToVirtual, setRouteToVirtual] = useState<boolean>(false);
@@ -33,12 +53,29 @@ export const LivePhraseView: React.FC = () => {
 
   const [engineWarm, setEngineWarm] = useState(false);
   const [warming, setWarming] = useState(false);
-  const [holding, setHolding] = useState(false);
-  const [converting, setConverting] = useState(false);
+  const [pttPhase, setPttPhase] = useState<PttPhase>("idle");
+  const [switchingMode, setSwitchingMode] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [history, setHistory] = useState<LivePhraseResult[]>([]);
 
+  // Fix B: Synchronous ref-backed PTT state machine (eliminates quick-click & async start races)
+  const phaseRef = useRef<PttPhase>("idle");
+  const turnIdRef = useRef<number>(0);
+  const pendingStopTurnRef = useRef<number | null>(null);
+  const pendingCancelTurnRef = useRef<number | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+
+  const setPhaseSync = useCallback((next: PttPhase) => {
+    phaseRef.current = next;
+    setPttPhase(next);
+  }, []);
+
   const voices = AUDITED_VOICES.filter((v) => v.accent === accentFilter);
+  const engineRunning =
+    telemetry.status === "running" || telemetry.status === "recovering_hot_plug";
+  const hasExplicitVirtualCable = Boolean(selectedOutputId || telemetry.active_output_id);
+  const virtualModeConflict =
+    routeToVirtual && telemetry.output_mode !== "converted";
 
   const refreshState = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -66,6 +103,92 @@ export const LivePhraseView: React.FC = () => {
     });
     return () => unlisten?.();
   }, []);
+
+  const finalizeTake = useCallback(
+    async (turnId: number) => {
+      if (turnId !== turnIdRef.current) return;
+      setPhaseSync("finishing");
+      setErrorMsg(null);
+      try {
+        const res = await daemonApi.livePhrasePttStop(
+          selectedVoice,
+          [
+            ["UPI", "U P I"],
+            ["K8s", "Kubernetes"],
+            ["lakh", "hundred thousand"],
+          ],
+          routeToVirtual,
+          previewOnSpeakers
+        );
+        if (turnId !== turnIdRef.current) return;
+        setEngineWarm(true);
+        if (res.transcript.trim().length > 0) {
+          setHistory((prev) => [res, ...prev.slice(0, 7)]);
+          if (res.playback_error) {
+            setErrorMsg(
+              `Phrase converted (saved for replay), but playback failed: ${res.playback_error}`
+            );
+          }
+        } else {
+          setErrorMsg("No speech detected in phrase — hold slightly longer and speak clearly.");
+        }
+      } catch (e) {
+        if (turnId === turnIdRef.current) {
+          setErrorMsg(`Live conversion error: ${e}`);
+        }
+      } finally {
+        if (turnId === turnIdRef.current) {
+          pendingStopTurnRef.current = null;
+          pendingCancelTurnRef.current = null;
+          activePointerIdRef.current = null;
+          setPhaseSync("idle");
+        }
+      }
+    },
+    [previewOnSpeakers, routeToVirtual, selectedVoice, setPhaseSync]
+  );
+
+  const cancelActiveTake = useCallback(async () => {
+    const cur = phaseRef.current;
+    if (cur === "idle" || cur === "finishing") return;
+    const turnId = turnIdRef.current;
+    pendingStopTurnRef.current = null;
+    if (cur === "starting") {
+      pendingCancelTurnRef.current = turnId;
+      return;
+    }
+    activePointerIdRef.current = null;
+    setPhaseSync("idle");
+    if (isTauriRuntime()) {
+      try {
+        await daemonApi.livePhrasePttCancel();
+      } catch {
+        // ignore cancel error if daemon already stopped
+      }
+    }
+  }, [setPhaseSync]);
+
+  // Auto-cancel an in-progress hold on window blur or component teardown (never transmit stale take)
+  useEffect(() => {
+    const onBlur = () => {
+      void cancelActiveTake();
+    };
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      if (phaseRef.current === "starting" || phaseRef.current === "recording") {
+        void daemonApi.livePhrasePttCancel().catch(() => {});
+      }
+    };
+  }, [cancelActiveTake]);
+
+  // Auto-finalize cleanly once the daemon signals the 15-second preallocated cap is reached
+  useEffect(() => {
+    if (telemetry.phrase_capture_capped && phaseRef.current === "recording") {
+      const turnId = turnIdRef.current;
+      void finalizeTake(turnId);
+    }
+  }, [telemetry.phrase_capture_capped, finalizeTake]);
 
   const handleDownloadPack = async () => {
     if (!isTauriRuntime() || downloading) return;
@@ -100,47 +223,118 @@ export const LivePhraseView: React.FC = () => {
     }
   };
 
-  const startHold = async () => {
-    if (!isTauriRuntime() || holding || converting) return;
+  const handleSwitchVirtualToConverted = async () => {
+    if (!isTauriRuntime() || switchingMode) return;
     setErrorMsg(null);
+    setSwitchingMode(true);
     try {
-      await daemonApi.livePhrasePttStart();
-      setHolding(true);
+      await onSetOutputMode("converted", selectedOutputId || telemetry.active_output_id || null);
+      setRouteToVirtual(true);
     } catch (e) {
-      setErrorMsg(`Start Live Mic Engine first in Broadcast Mic tab (${e})`);
+      setErrorMsg(`Could not switch virtual cable to Converted mode: ${e}`);
+    } finally {
+      setSwitchingMode(false);
     }
   };
 
-  const stopHold = async () => {
-    if (!isTauriRuntime() || !holding) return;
-    setHolding(false);
-    setConverting(true);
+  const handleMuteVirtual = async () => {
+    if (!isTauriRuntime() || switchingMode) return;
+    setErrorMsg(null);
+    setSwitchingMode(true);
+    try {
+      await onSetOutputMode("muted");
+    } catch (e) {
+      setErrorMsg(`Mute failed: ${e}`);
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
+
+  const handlePointerDown = async (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!isTauriRuntime() || phaseRef.current !== "idle") return;
+    if (e.button !== 0) return;
+
+    if (routeToVirtual && telemetry.output_mode !== "converted") {
+      setErrorMsg(
+        "Switch Virtual Cable Output Mode to 'Converted Accent' first so original speech cannot leak into the call."
+      );
+      return;
+    }
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    activePointerIdRef.current = e.pointerId;
+    const turnId = turnIdRef.current + 1;
+    turnIdRef.current = turnId;
+    pendingStopTurnRef.current = null;
+    pendingCancelTurnRef.current = null;
+    setErrorMsg(null);
+    setPhaseSync("starting");
+
+    try {
+      await daemonApi.livePhrasePttStart();
+      if (turnId !== turnIdRef.current) return;
+
+      if (pendingCancelTurnRef.current === turnId) {
+        pendingCancelTurnRef.current = null;
+        setPhaseSync("idle");
+        await daemonApi.livePhrasePttCancel().catch(() => {});
+        return;
+      }
+
+      if (pendingStopTurnRef.current === turnId) {
+        // User released during async start IPC — send exactly one stop now
+        pendingStopTurnRef.current = null;
+        await finalizeTake(turnId);
+        return;
+      }
+
+      setPhaseSync("recording");
+    } catch (err) {
+      if (turnId === turnIdRef.current) {
+        activePointerIdRef.current = null;
+        setPhaseSync("idle");
+        setErrorMsg(`Start Live Mic Engine first in Broadcast Mic tab (${err})`);
+      }
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    const turnId = turnIdRef.current;
+    if (phaseRef.current === "starting") {
+      pendingStopTurnRef.current = turnId;
+      return;
+    }
+    if (phaseRef.current === "recording") {
+      void finalizeTake(turnId);
+    }
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    void cancelActiveTake();
+  };
+
+  const handleReplay = async (wavPath: string) => {
+    if (!isTauriRuntime()) return;
     setErrorMsg(null);
     try {
-      const res = await daemonApi.livePhrasePttStop(
-        selectedVoice,
-        [
-          ["UPI", "U P I"],
-          ["K8s", "Kubernetes"],
-          ["lakh", "hundred thousand"],
-        ],
-        routeToVirtual,
-        previewOnSpeakers
-      );
-      setEngineWarm(true);
-      if (res.transcript.trim().length > 0) {
-        setHistory((prev) => [res, ...prev.slice(0, 7)]);
-      } else {
-        setErrorMsg("No speech detected in phrase — hold slightly longer and speak clearly.");
-      }
+      await daemonApi.playWavPreview(wavPath, routeToVirtual, previewOnSpeakers);
     } catch (e) {
-      setErrorMsg(`Live conversion error: ${e}`);
-    } finally {
-      setConverting(false);
+      setErrorMsg(`Replay failed: ${e}`);
     }
   };
 
   const latest = history[0] ?? null;
+  const holding = pttPhase === "starting" || pttPhase === "recording";
+  const converting = pttPhase === "finishing";
+  const captureSecs = telemetry.phrase_capturing ? telemetry.phrase_capture_seconds : 0;
+  const remainingSecs = Math.max(0, MAX_PHRASE_SECS - captureSecs);
 
   return (
     <div className="space-y-5">
@@ -150,16 +344,16 @@ export const LivePhraseView: React.FC = () => {
           <div className="max-w-2xl">
             <div className="mb-1.5 inline-flex items-center gap-2 rounded-full bg-cyan-500/15 px-3 py-1 text-xs font-semibold text-cyan-300">
               <Radio className="h-3.5 w-3.5" />
-              Live Phrase Mode • Consistent ~1.0–1.8 s Delay (CPU-Only, 0 VRAM)
+              Push-to-Speak Phrase Mode • Warm Post-Release Conversion (CPU-Only, 0 VRAM)
             </div>
             <h2 className="text-lg font-bold text-slate-100">
-              Hold to Speak → Instant British or American English Output
+              Hold to Speak → Exclusive British or American Output
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-300">
               Keeps <strong>Parakeet-TDT 0.6B v2 INT8</strong> +{" "}
-              <strong>Kyutai Pocket TTS INT8</strong> warm in CPU RAM (~1.5 GB, 0 VRAM). Hold the
-              Push-to-Speak button, say a short phrase, release — and AccentFlow speaks it in your
-              chosen British or American voice straight to your speakers or Virtual Mic.
+              <strong>Kyutai Pocket TTS INT8</strong> warm in CPU RAM (~1.5 GB, 0 VRAM). Daemon
+              exclusivity ensures your original mic and converted voice{" "}
+              <strong>never play simultaneously</strong> on the Virtual Cable.
             </p>
           </div>
 
@@ -210,24 +404,24 @@ export const LivePhraseView: React.FC = () => {
         </div>
       </div>
 
-      {errorMsg && (
+      {(errorMsg || telemetry.last_playback_error) && (
         <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-          <span>{errorMsg}</span>
+          <span>{errorMsg ?? telemetry.last_playback_error}</span>
         </div>
       )}
 
       {/* Main Hold-to-Speak Console + Voice Picker */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Left: Push-to-Speak Console + Real Measured Latency */}
+        {/* Left: Push-to-Speak Console + Exclusive Routing + Measured Telemetry */}
         <div className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#111622] p-5 lg:col-span-5">
           <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-800 bg-[#0b0f19] p-6 text-center">
             <button
-              onMouseDown={startHold}
-              onMouseUp={stopHold}
-              onMouseLeave={() => holding && stopHold()}
+              onPointerDown={handlePointerDown}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerCancel}
               disabled={converting || (isTauriRuntime() && !modelStatus?.all_phase3_ready)}
-              className={`flex h-28 w-28 cursor-pointer flex-col items-center justify-center rounded-full border-2 font-bold transition select-none disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`flex h-28 w-28 cursor-pointer flex-col items-center justify-center rounded-full border-2 font-bold transition select-none touch-none disabled:cursor-not-allowed disabled:opacity-40 ${
                 holding
                   ? "scale-105 border-rose-400 bg-rose-500/25 text-rose-100 shadow-[0_0_36px_rgba(244,63,94,0.45)]"
                   : converting
@@ -241,13 +435,93 @@ export const LivePhraseView: React.FC = () => {
                 <Mic className="h-8 w-8" />
               )}
               <span className="mt-1.5 text-[11px]">
-                {holding ? "RELEASE!" : converting ? "CONVERTING" : "HOLD TO SPEAK"}
+                {pttPhase === "starting"
+                  ? "STARTING..."
+                  : pttPhase === "recording"
+                  ? "RELEASE!"
+                  : converting
+                  ? "CONVERTING"
+                  : "HOLD TO SPEAK"}
               </span>
             </button>
-            <p className="mt-3 text-[11px] text-slate-400">
-              Ensure <strong>Live Mic Engine</strong> is running in the Broadcast Mic tab, then hold
-              &amp; speak 1–2 sentences.
-            </p>
+
+            {holding ? (
+              <div className="mt-3 w-full max-w-[220px]">
+                <div className="mb-1 flex justify-between font-mono text-[11px] text-rose-300">
+                  <span>{captureSecs.toFixed(1)}s captured</span>
+                  <span>{remainingSecs.toFixed(1)}s left</span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full rounded-full bg-rose-400 transition-all duration-75"
+                    style={{ width: `${Math.min(100, (captureSecs / MAX_PHRASE_SECS) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <p className="mt-3 text-[11px] text-slate-400">
+                Max {MAX_PHRASE_SECS}s per take. Pointer-captured &amp; blur-safe (cancels cleanly
+                if focus is lost).
+              </p>
+            )}
+          </div>
+
+          {/* Exclusive Daemon Output Ownership Panel */}
+          <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3 text-xs">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="font-semibold text-slate-200">Virtual Cable Owner</span>
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                  telemetry.output_mode === "converted"
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : telemetry.output_mode === "enhanced"
+                    ? "bg-amber-500/15 text-amber-300"
+                    : "bg-slate-800 text-slate-400"
+                }`}
+              >
+                {telemetry.output_mode}
+              </span>
+            </div>
+
+            {virtualModeConflict && (
+              <div className="mb-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+                <p className="leading-relaxed">
+                  {telemetry.output_mode === "enhanced"
+                    ? "Broadcast Enhanced Mic currently owns the Virtual Cable. Switch to Converted Accent so the caller never hears both voices."
+                    : "Virtual Cable is Muted. Switch to Converted Accent to transmit converted phrases."}
+                </p>
+                <button
+                  onClick={handleSwitchVirtualToConverted}
+                  disabled={switchingMode || !engineRunning || !hasExplicitVirtualCable}
+                  className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <ArrowRightLeft className="h-3.5 w-3.5" />
+                  {!engineRunning
+                    ? "Start Live Mic Engine First"
+                    : !hasExplicitVirtualCable
+                    ? "Select Virtual Cable in Broadcast Mic Tab"
+                    : "1-Click Switch Cable to Converted Accent"}
+                </button>
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <button
+                onClick={handleMuteVirtual}
+                disabled={switchingMode || !engineRunning || telemetry.output_mode === "muted"}
+                className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <VolumeX className="h-3.5 w-3.5" />
+                Mute &amp; Flush Cable
+              </button>
+              <button
+                onClick={() => void onCancelPlayback()}
+                disabled={!engineRunning || !telemetry.converted_playback_active}
+                className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Cancel Playing
+              </button>
+            </div>
           </div>
 
           {/* Routing Switches */}
@@ -268,7 +542,7 @@ export const LivePhraseView: React.FC = () => {
             <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-800 bg-[#0b0f19] px-3.5 py-2.5 text-xs">
               <span className="flex items-center gap-2 text-slate-200">
                 <Radio className="h-3.5 w-3.5 text-emerald-400" />
-                Inject into Virtual Mic (Discord / Zoom)
+                Inject into Virtual Mic (Exclusive Converted Mode)
               </span>
               <input
                 type="checkbox"
@@ -279,14 +553,14 @@ export const LivePhraseView: React.FC = () => {
             </label>
           </div>
 
-          {/* Real Measured Latency Breakdown */}
+          {/* Real Measured Post-Release Conversion Telemetry */}
           <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
             <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
               <span className="flex items-center gap-1 font-semibold text-slate-200">
-                <Clock className="h-3.5 w-3.5 text-cyan-400" /> Last Phrase Telemetry
+                <Clock className="h-3.5 w-3.5 text-cyan-400" /> Post-Release Conversion
               </span>
               <span className="font-mono text-emerald-300">
-                {latest ? `${(latest.total_ms / 1000).toFixed(2)}s total` : "Waiting..."}
+                {latest ? `${(latest.total_ms / 1000).toFixed(2)}s WAV→WAV` : "Waiting..."}
               </span>
             </div>
             <div className="grid grid-cols-3 gap-2 text-center font-mono text-[11px]">
@@ -412,9 +686,7 @@ export const LivePhraseView: React.FC = () => {
                       </div>
                     </div>
                     <button
-                      onClick={() =>
-                        daemonApi.playWavPreview(h.wav_path, routeToVirtual, previewOnSpeakers)
-                      }
+                      onClick={() => void handleReplay(h.wav_path)}
                       className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-200 hover:bg-slate-700"
                     >
                       <Play className="h-3 w-3" /> Replay

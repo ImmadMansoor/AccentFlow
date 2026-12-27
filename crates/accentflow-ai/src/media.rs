@@ -2,9 +2,7 @@ use std::fs::File;
 use std::path::Path;
 use std::process::Command;
 
-use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
-};
+use accentflow_protocol::CANONICAL_SAMPLE_RATE;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::formats::FormatOptions;
@@ -13,7 +11,102 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use thiserror::Error;
 
+use crate::resample::resample_mono_exact;
+
 pub const ASR_SAMPLE_RATE: u32 = 16_000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct VideoStreamTiming {
+    pub duration_sec: f64,
+    pub start_time_sec: f64,
+    /// Exact video end position in 48 kHz samples computed before millisecond rounding.
+    pub end_samples_48k: usize,
+}
+
+/// Probes the selected video stream's exact duration & time origin via external `ffprobe`
+/// so video export checks never rely on decoded audio duration.
+pub fn probe_video_stream_timing(path: &Path) -> Result<VideoStreamTiming, MediaError> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration,duration_ts,time_base,start_time:format=duration",
+            "-of",
+            "json",
+            &path.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| MediaError::Ffmpeg(format!("Failed to invoke ffprobe: {e}")))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(MediaError::Ffmpeg(format!(
+            "ffprobe could not inspect video stream: {stderr}"
+        )));
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| MediaError::Ffmpeg(format!("Invalid ffprobe JSON output: {e}")))?;
+
+    let stream = val
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| MediaError::Ffmpeg("Source file contains no video stream (v:0)".into()))?;
+
+    let start_time_sec = stream
+        .get("start_time")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    // Prefer exact rational `duration_ts * time_base` when available; fall back to stream/format duration
+    let duration_from_ts = stream
+        .get("duration_ts")
+        .and_then(|v| v.as_i64())
+        .and_then(|ts| {
+            let tb = stream.get("time_base")?.as_str()?;
+            let (num, den) = tb.split_once('/')?;
+            let n = num.parse::<f64>().ok()?;
+            let d = den.parse::<f64>().ok()?;
+            if d > 0.0 && ts > 0 {
+                Some((ts as f64) * n / d)
+            } else {
+                None
+            }
+        });
+
+    let duration_sec = duration_from_ts
+        .or_else(|| {
+            stream
+                .get("duration")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+        })
+        .or_else(|| {
+            val.get("format")
+                .and_then(|f| f.get("duration"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+        })
+        .filter(|&d| d.is_finite() && d > 0.0)
+        .ok_or_else(|| {
+            MediaError::Ffmpeg(
+                "Video stream duration is unknown; cannot guarantee synchronized video remux."
+                    .into(),
+            )
+        })?;
+
+    let end_samples_48k = (duration_sec * CANONICAL_SAMPLE_RATE as f64).floor() as usize;
+    Ok(VideoStreamTiming {
+        duration_sec,
+        start_time_sec,
+        end_samples_48k,
+    })
+}
 
 #[derive(Debug, Error)]
 pub enum MediaError {
@@ -193,42 +286,7 @@ fn decode_video_via_external_ffmpeg(path: &Path) -> Result<(Vec<f32>, u32), Medi
 }
 
 fn resample_to_16k(input: &[f32], orig_sr: u32) -> Result<Vec<f32>, MediaError> {
-    let chunk_size = 1024usize;
-    let params = SincInterpolationParameters {
-        sinc_len: 128,
-        f_cutoff: 0.94,
-        interpolation: SincInterpolationType::Linear,
-        oversampling_factor: 128,
-        window: WindowFunction::BlackmanHarris2,
-    };
-
-    let ratio = ASR_SAMPLE_RATE as f64 / orig_sr as f64;
-    let mut resampler = SincFixedIn::<f32>::new(ratio, 1.1, params, chunk_size, 1)
-        .map_err(|e| MediaError::Resample(e.to_string()))?;
-
-    let mut out = Vec::with_capacity(((input.len() as f64 * ratio) as usize) + 1024);
-    let mut pos = 0usize;
-    let mut buf = vec![vec![0.0_f32; chunk_size]];
-
-    while pos < input.len() {
-        let end = (pos + chunk_size).min(input.len());
-        let len = end - pos;
-        buf[0][..len].copy_from_slice(&input[pos..end]);
-        if len < chunk_size {
-            buf[0][len..].fill(0.0);
-        }
-        let res = resampler
-            .process(&buf, None)
-            .map_err(|e| MediaError::Resample(e.to_string()))?;
-        if let Some(ch0) = res.first() {
-            out.extend_from_slice(ch0);
-        }
-        pos += chunk_size;
-    }
-
-    let expected_len = ((input.len() as f64 * ratio).round() as usize).min(out.len());
-    out.truncate(expected_len);
-    Ok(out)
+    resample_mono_exact(input, orig_sr, ASR_SAMPLE_RATE, None).map_err(MediaError::Resample)
 }
 
 /// Decodes audio/video into stereo 44,100 Hz float32 `[left, right]` for opt-in HTDemucs v4 vocal isolation.
@@ -365,37 +423,5 @@ fn decode_stereo_via_ffmpeg(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), Me
 }
 
 fn resample_channel(input: &[f32], orig_sr: u32, target_sr: u32) -> Result<Vec<f32>, MediaError> {
-    let chunk_size = 1024usize;
-    let params = SincInterpolationParameters {
-        sinc_len: 128,
-        f_cutoff: 0.94,
-        interpolation: SincInterpolationType::Linear,
-        oversampling_factor: 128,
-        window: WindowFunction::BlackmanHarris2,
-    };
-    let ratio = target_sr as f64 / orig_sr as f64;
-    let mut resampler = SincFixedIn::<f32>::new(ratio, 1.1, params, chunk_size, 1)
-        .map_err(|e| MediaError::Resample(e.to_string()))?;
-
-    let mut out = Vec::with_capacity(((input.len() as f64 * ratio) as usize) + 1024);
-    let mut buf = vec![vec![0.0_f32; chunk_size]];
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let end = (pos + chunk_size).min(input.len());
-        let len = end - pos;
-        buf[0][..len].copy_from_slice(&input[pos..end]);
-        if len < chunk_size {
-            buf[0][len..].fill(0.0);
-        }
-        let res = resampler
-            .process(&buf, None)
-            .map_err(|e| MediaError::Resample(e.to_string()))?;
-        if let Some(ch0) = res.first() {
-            out.extend_from_slice(ch0);
-        }
-        pos += chunk_size;
-    }
-    let expected = ((input.len() as f64 * ratio).round() as usize).min(out.len());
-    out.truncate(expected);
-    Ok(out)
+    resample_mono_exact(input, orig_sr, target_sr, None).map_err(MediaError::Resample)
 }
