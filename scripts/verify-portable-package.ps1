@@ -1,14 +1,17 @@
-# Local Portable Package Smoke Verifier for AccentFlow (Windows x64)
+﻿# Local Portable Package Smoke Verifier for AccentFlow (Windows x64)
 # Extracts AccentFlow-win-x64-portable.zip to a fresh directory OUTSIDE the git checkout and verifies:
 # 1. Exact 7-entry SHA256SUMS.txt manifest (rejects duplicates, missing, or unexpected files).
 # 2. Provenance parity: BUILD-INFO.txt commit matches ExpectedCommit (default: repo HEAD) and
 #    packaged README.md matches the checkout's README.md byte-for-byte.
 # 3. Standalone audio-daemon.exe launches from the clean folder, responds to Named Pipe `ping`
-#    from that exact PID, reports Windows Working Set MiB, and shuts down cleanly via `shutdown`.
-# 4. Never interrupts or kills pre-existing user `audio-daemon` processes: aborts cleanly if the
-#    shared Named Pipe is already owned, and cleans up ONLY processes launched by this script.
-# 5. Notes explicitly that UI auto-spawn is INCONCLUSIVE if no interactive UI request fires, and
-#    verifies missing-daemon isolation (no Cargo target fallback).
+#    from that exact PID, reports Windows Working Set MiB, and shuts down cleanly via `shutdown`
+#    ONLY after verifying the responding pipe PID matches the test-owned daemon.
+# 4. Never interrupts or kills unrelated `audio-daemon` processes: aborts cleanly if the shared
+#    pipe is already owned, validates both unique extraction path AND parent UI PID before
+#    adopting any discovered process handle, reports interference without terminating unrelated
+#    processes, and verifies handle identity before cleanup.
+# 5. Reports UI auto-spawn (Step 4) AND missing-daemon isolation (Step 5) honestly as INCONCLUSIVE
+#    if the positive UI launch did not establish that an IPC request occurred.
 param(
     [string]$ZipPath = "dist-release\AccentFlow-win-x64-portable.zip",
     [string]$ExpectedCommit = ""
@@ -59,6 +62,24 @@ function Test-PipeInUse {
     }
 }
 
+function Stop-OwnedPipeDaemonSafely {
+    param(
+        [System.Diagnostics.Process]$DaemonProcess
+    )
+    # Confirm the responding pipe PID belongs to our test daemon BEFORE sending `shutdown`!
+    $pingRaw = Invoke-DaemonPipeCommand -JsonCommand '{"cmd":"ping"}' -TimeoutMs 1500
+    $pingObj = $pingRaw | ConvertFrom-Json
+    if (-not $pingObj -or $pingObj.type -ne "pong" -or [int]$pingObj.pid -ne $DaemonProcess.Id) {
+        throw "Pipe ownership interference: ping returned PID $($pingObj.pid) instead of test daemon PID $($DaemonProcess.Id); refusing to send shutdown."
+    }
+    $shutRaw = Invoke-DaemonPipeCommand -JsonCommand '{"cmd":"shutdown"}' -TimeoutMs 2000
+    $null = $DaemonProcess.WaitForExit(3000)
+    if (-not $DaemonProcess.HasExited -or $DaemonProcess.ExitCode -ne 0) {
+        throw "audio-daemon.exe PID=$($DaemonProcess.Id) did not exit cleanly (HasExited=$($DaemonProcess.HasExited), ExitCode=$($DaemonProcess.ExitCode))."
+    }
+    return $shutRaw
+}
+
 # Safety guard: NEVER kill or shut down another user's running audio-daemon!
 $preExistingDaemons = @(Get-Process -Name "audio-daemon" -ErrorAction SilentlyContinue)
 if ($preExistingDaemons.Count -gt 0 -or (Test-PipeInUse)) {
@@ -68,18 +89,52 @@ if ($preExistingDaemons.Count -gt 0 -or (Test-PipeInUse)) {
 $guid = [Guid]::NewGuid().ToString("N").Substring(0, 8)
 $cleanDir = Join-Path $env:TEMP "accentflow-clean-verify-$guid"
 $missingDaemonDir = Join-Path $env:TEMP "accentflow-missing-daemon-$guid"
-$ownedPids = New-Object System.Collections.Generic.List[int]
+
+# Track owned Process handles + expected paths (NEVER bare PIDs!) so cleanup verifies exact identity
+$ownedHandles = New-Object System.Collections.Generic.List[object]
+
+function Register-OwnedProcess {
+    param(
+        [System.Diagnostics.Process]$Proc,
+        [string]$ExpectedPath
+    )
+    $startTime = $null
+    try { $startTime = $Proc.StartTime } catch {}
+    $ownedHandles.Add([PSCustomObject]@{
+        Process      = $Proc
+        ExpectedPath = [System.IO.Path]::GetFullPath($ExpectedPath)
+        StartTime    = $startTime
+    })
+}
 
 function Stop-OwnedProcesses {
-    foreach ($pidVal in @($ownedPids)) {
+    foreach ($entry in @($ownedHandles)) {
         try {
-            $p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
-            if ($p -and -not $p.HasExited) {
-                Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue
+            $proc = $entry.Process
+            if ($proc -and -not $proc.HasExited) {
+                $proc.Refresh()
+                $pathMatches = $true
+                try {
+                    if ($proc.Path) {
+                        $pathMatches = ([System.IO.Path]::GetFullPath($proc.Path) -ieq $entry.ExpectedPath)
+                    }
+                } catch {}
+                $timeMatches = $true
+                try {
+                    if ($entry.StartTime -ne $null) {
+                        $timeMatches = ($proc.StartTime -eq $entry.StartTime)
+                    }
+                } catch {}
+                if ($pathMatches -and $timeMatches) {
+                    $proc.Kill()
+                    $null = $proc.WaitForExit(2000)
+                }
             }
-        } catch {}
+        } catch {} finally {
+            try { $entry.Process.Dispose() } catch {}
+        }
     }
-    $ownedPids.Clear()
+    $ownedHandles.Clear()
 }
 
 try {
@@ -149,9 +204,9 @@ try {
     Write-Host "Provenance OK: Commit=$packagedCommit, README.md matches checkout byte-for-byte." -ForegroundColor Green
 
     Write-Host "=== 3. Verifying Standalone Clean-Folder audio-daemon.exe ===" -ForegroundColor Cyan
-    $daemonExe = Join-Path $cleanDir "audio-daemon.exe"
+    $daemonExe = [System.IO.Path]::GetFullPath((Join-Path $cleanDir "audio-daemon.exe"))
     $daemonProc = Start-Process -FilePath $daemonExe -WorkingDirectory $cleanDir -PassThru
-    $ownedPids.Add($daemonProc.Id)
+    Register-OwnedProcess -Proc $daemonProc -ExpectedPath $daemonExe
     $pong = $null
     for ($i = 0; $i -lt 25; $i++) {
         Start-Sleep -Milliseconds 120
@@ -167,7 +222,7 @@ try {
         throw "audio-daemon.exe failed to answer Ping over Named Pipe."
     }
     if ([int]$pong.pid -ne $daemonProc.Id) {
-        throw "Pipe answered by unexpected PID $($pong.pid) instead of clean daemon PID $($daemonProc.Id)"
+        throw "Pipe interference: answered by unexpected PID $($pong.pid) instead of clean daemon PID $($daemonProc.Id)."
     }
     $daemonProc.Refresh()
     $daemonWsMib = [Math]::Round($daemonProc.WorkingSet64 / 1MB, 2)
@@ -181,55 +236,73 @@ try {
     }
     Write-Host "Diagnostics OK (vb_cable_detected=$($diag.vb_cable_detected), items=$($diag.items.Count))" -ForegroundColor Green
 
-    $shutRaw = Invoke-DaemonPipeCommand -JsonCommand '{"cmd":"shutdown"}' -TimeoutMs 2000
-    $null = $daemonProc.WaitForExit(3000)
-    if (-not $daemonProc.HasExited -or $daemonProc.ExitCode -ne 0) {
-        throw "audio-daemon.exe did not exit cleanly (HasExited=$($daemonProc.HasExited), ExitCode=$($daemonProc.ExitCode))."
-    }
+    $shutRaw = Stop-OwnedPipeDaemonSafely -DaemonProcess $daemonProc
     Write-Host "Clean IPC Shutdown verified ($shutRaw, exit code 0)." -ForegroundColor Green
+    Stop-OwnedProcesses
 
     Write-Host "=== 4. Checking Release accentflow.exe Sibling Auto-Spawn ===" -ForegroundColor Cyan
-    $uiExe = Join-Path $cleanDir "accentflow.exe"
+    $uiExe = [System.IO.Path]::GetFullPath((Join-Path $cleanDir "accentflow.exe"))
     $uiProc = Start-Process -FilePath $uiExe -WorkingDirectory $cleanDir -PassThru
-    $ownedPids.Add($uiProc.Id)
-    $spawnedDaemon = $null
+    Register-OwnedProcess -Proc $uiProc -ExpectedPath $uiExe
+    $spawnedOwnedDaemon = $null
+    $positiveIpcObserved = $false
+
     for ($i = 0; $i -lt 35; $i++) {
         Start-Sleep -Milliseconds 200
-        $d = Get-Process -Name "audio-daemon" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($d) {
-            $spawnedDaemon = $d
-            $ownedPids.Add($d.Id)
-            break
+        $candidates = @(Get-CimInstance Win32_Process -Filter "Name='audio-daemon.exe'" -ErrorAction SilentlyContinue)
+        if ($candidates.Count -eq 0) { continue }
+
+        foreach ($cand in $candidates) {
+            $candPath = if ($cand.ExecutablePath) { [System.IO.Path]::GetFullPath($cand.ExecutablePath) } else { "" }
+            $candPid = [int]$cand.ProcessId
+            $candParent = [int]$cand.ParentProcessId
+            if ($candPath -ieq $daemonExe -and $candParent -eq $uiProc.Id) {
+                # ONLY adopt as owned AFTER verifying BOTH exact extracted path AND parent UI PID!
+                $procObj = Get-Process -Id $candPid -ErrorAction SilentlyContinue
+                if ($procObj) {
+                    Register-OwnedProcess -Proc $procObj -ExpectedPath $daemonExe
+                    $spawnedOwnedDaemon = $procObj
+                    $positiveIpcObserved = $true
+                    break
+                }
+            } elseif ($candParent -eq $uiProc.Id) {
+                # Our UI spawned the WRONG binary path — fail without terminating unrelated processes
+                throw "FAILURE: accentflow.exe (PID=$($uiProc.Id)) spawned wrong daemon binary: $candPath (expected $daemonExe)"
+            } else {
+                # Unrelated audio-daemon appeared during the test — report interference and leave it untouched!
+                throw "INTERFERENCE: An unrelated audio-daemon.exe (PID=$candPid, Parent=$candParent, Path=$candPath) appeared during verification. Left untouched; re-run when no other daemon is starting."
+            }
         }
+        if ($spawnedOwnedDaemon) { break }
     }
-    if (-not $spawnedDaemon) {
+
+    if (-not $spawnedOwnedDaemon) {
         Write-Host "INCONCLUSIVE: UI launched (PID=$($uiProc.Id)) but did not auto-spawn audio-daemon.exe within 7s (WebView2 IPC request may require an interactive desktop session)." -ForegroundColor Yellow
     } else {
-        $dPath = $spawnedDaemon.Path
-        if ($dPath -ne $daemonExe) {
-            throw "accentflow.exe spawned wrong daemon binary: $dPath (expected $daemonExe)"
-        }
-        Write-Host "PASS: accentflow.exe spawned sibling clean daemon: $dPath (PID=$($spawnedDaemon.Id))" -ForegroundColor Green
-        try {
-            $null = Invoke-DaemonPipeCommand -JsonCommand '{"cmd":"shutdown"}' -TimeoutMs 1500
-            $null = $spawnedDaemon.WaitForExit(2000)
-        } catch {}
+        Write-Host "PASS: accentflow.exe spawned sibling clean daemon: $daemonExe (PID=$($spawnedOwnedDaemon.Id))" -ForegroundColor Green
+        $shutChild = Stop-OwnedPipeDaemonSafely -DaemonProcess $spawnedOwnedDaemon
+        Write-Host "Clean shutdown of UI-spawned daemon verified ($shutChild, exit code 0)." -ForegroundColor Green
     }
     Stop-OwnedProcesses
 
     Write-Host "=== 5. Verifying Missing-Daemon Isolation (Zero Cargo-Target Fallback) ===" -ForegroundColor Cyan
-    New-Item -ItemType Directory -Path $missingDaemonDir | Out-Null
-    Copy-Item $uiExe (Join-Path $missingDaemonDir "accentflow.exe")
-    $isolatedUi = Start-Process -FilePath (Join-Path $missingDaemonDir "accentflow.exe") -WorkingDirectory $missingDaemonDir -PassThru
-    $ownedPids.Add($isolatedUi.Id)
-    Start-Sleep -Seconds 3
-    $rogueDaemon = Get-Process -Name "audio-daemon" -ErrorAction SilentlyContinue
-    Stop-OwnedProcesses
-    if ($rogueDaemon) {
-        $roguePaths = ($rogueDaemon | ForEach-Object { $_.Path }) -join ", "
-        throw "FAILURE: Isolated release accentflow.exe fell back to external audio-daemon.exe ($roguePaths)!"
+    if (-not $positiveIpcObserved) {
+        Write-Host "INCONCLUSIVE: Step 4 did not observe an IPC auto-spawn request from accentflow.exe, so missing-daemon fallback isolation cannot be proven in this non-interactive session." -ForegroundColor Yellow
+    } else {
+        New-Item -ItemType Directory -Path $missingDaemonDir | Out-Null
+        $isoUiExe = [System.IO.Path]::GetFullPath((Join-Path $missingDaemonDir "accentflow.exe"))
+        Copy-Item $uiExe $isoUiExe
+        $isolatedUi = Start-Process -FilePath $isoUiExe -WorkingDirectory $missingDaemonDir -PassThru
+        Register-OwnedProcess -Proc $isolatedUi -ExpectedPath $isoUiExe
+        Start-Sleep -Seconds 3
+        $children = @(Get-CimInstance Win32_Process -Filter "Name='audio-daemon.exe' AND ParentProcessId=$($isolatedUi.Id)" -ErrorAction SilentlyContinue)
+        Stop-OwnedProcesses
+        if ($children.Count -gt 0) {
+            $roguePaths = ($children | ForEach-Object { "$($_.ExecutablePath) (PID=$($_.ProcessId))" }) -join ", "
+            throw "FAILURE: Isolated release accentflow.exe fell back to external audio-daemon.exe ($roguePaths)!"
+        }
+        Write-Host "PASS: Removing audio-daemon.exe prevented any fallback to Cargo target binaries." -ForegroundColor Green
     }
-    Write-Host "PASS: Removing audio-daemon.exe prevented any fallback to Cargo target binaries." -ForegroundColor Green
 
     Write-Host "=== LOCAL PORTABLE SMOKE VERIFICATION COMPLETED ===" -ForegroundColor Green
 } finally {
