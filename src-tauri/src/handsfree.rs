@@ -325,18 +325,25 @@ impl HandsFreeController {
     {
         let _op = self.op_lock.lock().await;
 
-        let (session_id, stop_flag, join_opt, was_idle, was_unconfirmed) = {
+        let (session_id, join_opt, was_idle, check_status_first) = {
             let mut guard = self.inner.lock().unwrap();
-            let was_unconfirmed = guard.state == HandsFreeLifecycleState::StopUnconfirmed;
+            let check_status_first = matches!(
+                guard.state,
+                HandsFreeLifecycleState::StopUnconfirmed | HandsFreeLifecycleState::Stopping
+            );
             let was_idle =
                 guard.state == HandsFreeLifecycleState::Idle && guard.active_join.is_none();
             let sid = guard.active_session_id;
-            let flag = guard.active_stop_flag.take();
+            // Set external_stop atomically under the inner lock so a concurrent self-exit
+            // worker cleanup can never race to publish a duplicate final state!
+            if let Some(flag) = guard.active_stop_flag.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
             let join = guard.active_join.take();
             if !was_idle {
                 guard.state = HandsFreeLifecycleState::Stopping;
             }
-            (sid, flag, join, was_idle, was_unconfirmed)
+            (sid, join, was_idle, check_status_first)
         };
 
         if was_idle {
@@ -346,13 +353,9 @@ impl HandsFreeController {
 
         sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Stopping));
 
-        // Signal worker cancellation immediately so local conversion stops regardless of IPC faults.
-        if let Some(flag) = stop_flag {
-            flag.store(true, Ordering::SeqCst);
-        }
-
-        // Reconcile daemon tap deactivation & renderer flush acknowledgement.
-        let reconcile_res = reconcile_stop_tap(&*backend, was_unconfirmed).await;
+        // Reconcile daemon tap deactivation & renderer flush acknowledgement immediately
+        // before waiting for any blocked synthesis to finish.
+        let reconcile_res = reconcile_stop_tap(&*backend, check_status_first).await;
 
         // Wait for the local worker (capture + inference tasks) to finish completely before publishing state.
         if let Some(handle) = join_opt {
@@ -591,9 +594,13 @@ async fn run_session_worker<B, S, C, V>(
             let conv = Arc::clone(&inf_converter);
             let v_id = inf_voice.clone();
             let gl = inf_glossary.clone();
+            let cb_ext_stop = Arc::clone(&inf_ext_stop);
+            let cb_abort = Arc::clone(&inf_abort);
             let metrics_res = tokio::task::spawn_blocking(move || {
                 let mut cb = |pcm_24k: &[f32]| {
-                    let _ = chunk_tx.send(ChunkMsg::Pcm(pcm_24k.to_vec()));
+                    if !cb_ext_stop.load(Ordering::Acquire) && !cb_abort.load(Ordering::Acquire) {
+                        let _ = chunk_tx.send(ChunkMsg::Pcm(pcm_24k.to_vec()));
+                    }
                 };
                 let res = conv.convert_clause_streaming(
                     &samples_16k,
@@ -602,12 +609,16 @@ async fn run_session_worker<B, S, C, V>(
                     inf_mimi_batch,
                     &mut cb,
                 );
-                match &res {
-                    Ok(_) => {
-                        let _ = chunk_tx.send(ChunkMsg::Finish);
-                    }
-                    Err(_) => {
-                        let _ = chunk_tx.send(ChunkMsg::Abort);
+                if cb_ext_stop.load(Ordering::Acquire) || cb_abort.load(Ordering::Acquire) {
+                    let _ = chunk_tx.send(ChunkMsg::Abort);
+                } else {
+                    match &res {
+                        Ok(_) => {
+                            let _ = chunk_tx.send(ChunkMsg::Finish);
+                        }
+                        Err(_) => {
+                            let _ = chunk_tx.send(ChunkMsg::Abort);
+                        }
                     }
                 }
                 res
@@ -618,6 +629,7 @@ async fn run_session_worker<B, S, C, V>(
             let playback_error = sender_task.await.unwrap_or(None);
 
             if inf_ext_stop.load(Ordering::Acquire)
+                || inf_abort.load(Ordering::Acquire)
                 || inf_latest_gen.load(Ordering::Acquire) != clause_gen
             {
                 continue;
@@ -650,11 +662,11 @@ async fn run_session_worker<B, S, C, V>(
                     }
                 }
                 Ok(Err(ClauseConvertError::EngineUnavailable(reason))) => {
-                    // Fatal: engine is unloaded / unavailable -> report affected clause and stop cleanly.
-                    inf_sink.emit(HandsFreeEvent::Error(format!(
-                        "Stopped Hands-Free streaming: clause #{clause_id} failed because the live engine is unavailable ({reason})."
-                    )));
+                    // Set cancellation BEFORE emitting the fatal notification!
                     inf_abort.store(true, Ordering::SeqCst);
+                    inf_sink.emit(HandsFreeEvent::Error(format!(
+                        "Stopping Hands-Free streaming: clause #{clause_id} failed because the live engine is unavailable ({reason})."
+                    )));
                     break;
                 }
                 Ok(Err(ClauseConvertError::ClauseFailed(reason))) => {
@@ -665,11 +677,11 @@ async fn run_session_worker<B, S, C, V>(
                     )));
                 }
                 Err(join_err) => {
-                    // Conversion worker task panicked/cancelled unexpectedly -> stop cleanly.
-                    inf_sink.emit(HandsFreeEvent::Error(format!(
-                        "Stopped Hands-Free streaming: conversion task failed on clause #{clause_id} ({join_err})."
-                    )));
+                    // Set cancellation BEFORE emitting the fatal notification!
                     inf_abort.store(true, Ordering::SeqCst);
+                    inf_sink.emit(HandsFreeEvent::Error(format!(
+                        "Stopping Hands-Free streaming: conversion task failed on clause #{clause_id} ({join_err})."
+                    )));
                     break;
                 }
             }
@@ -710,8 +722,9 @@ async fn run_session_worker<B, S, C, V>(
                 if poll_failure_count >= config.poll_max_consecutive_failures.max(1)
                     || elapsed >= config.poll_max_outage_duration
                 {
+                    worker_abort.store(true, Ordering::SeqCst);
                     sink.emit(HandsFreeEvent::Error(format!(
-                        "Stopped Hands-Free streaming: audio daemon capture poll failed {} consecutive time(s) over {:.1}s ({err}).",
+                        "Stopping Hands-Free streaming: audio daemon capture poll failed {} consecutive time(s) over {:.1}s ({err}).",
                         poll_failure_count,
                         elapsed.as_secs_f32()
                     )));
@@ -723,8 +736,9 @@ async fn run_session_worker<B, S, C, V>(
 
         if !polled.tap_active {
             if !external_stop.load(Ordering::Acquire) && !worker_abort.load(Ordering::Acquire) {
+                worker_abort.store(true, Ordering::SeqCst);
                 sink.emit(HandsFreeEvent::Error(
-                    "Live capture tap stopped by daemon.".into(),
+                    "Stopping Hands-Free streaming: live capture tap stopped by daemon.".into(),
                 ));
             }
             break;
@@ -751,8 +765,9 @@ async fn run_session_worker<B, S, C, V>(
                     downsampler = fresh_ds;
                 }
                 Err(e) => {
+                    worker_abort.store(true, Ordering::SeqCst);
                     sink.emit(HandsFreeEvent::Error(format!(
-                        "Stopped Hands-Free streaming: failed to reset 48->16 kHz resampler ({e})."
+                        "Stopping Hands-Free streaming: failed to reset 48->16 kHz resampler ({e})."
                     )));
                     break;
                 }
@@ -765,8 +780,9 @@ async fn run_session_worker<B, S, C, V>(
 
         pcm_16k_buf.clear();
         if let Err(e) = downsampler.push(&polled.samples_48k, &mut pcm_16k_buf) {
+            worker_abort.store(true, Ordering::SeqCst);
             sink.emit(HandsFreeEvent::Error(format!(
-                "Stopped Hands-Free streaming: resampler failed ({e})."
+                "Stopping Hands-Free streaming: resampler failed ({e})."
             )));
             break;
         }
@@ -777,8 +793,9 @@ async fn run_session_worker<B, S, C, V>(
         let clauses = match vad.push_samples_16k(&pcm_16k_buf) {
             Ok(c) => c,
             Err(e) => {
+                worker_abort.store(true, Ordering::SeqCst);
                 sink.emit(HandsFreeEvent::Error(format!(
-                    "Stopped Hands-Free streaming: VAD error ({e})."
+                    "Stopping Hands-Free streaming: VAD error ({e})."
                 )));
                 break;
             }
@@ -803,37 +820,53 @@ async fn run_session_worker<B, S, C, V>(
         }
     }
 
-    // Close clause channel so inference_task drains/exits cleanly, and wait for it to finish!
+    // Signal cancellation to inference & sender immediately and close the queue so queued
+    // clauses cannot start and in-flight blocked synthesis drops late chunks!
+    worker_abort.store(true, Ordering::SeqCst);
     drop(clause_tx);
+
+    // Self-exit path: immediately transition to `Stopping` and invalidate/flush the daemon tap
+    // BEFORE awaiting `inference_task` so an in-flight blocked conversion cannot transmit late
+    // audio while capture is already failing.
+    let mut self_exit_reconcile: Option<Result<(), String>> = None;
+    let entered_stopping = {
+        let mut guard = inner.lock().unwrap();
+        if !external_stop.load(Ordering::Acquire)
+            && guard.active_session_id == session_id
+            && guard.state == HandsFreeLifecycleState::Running
+        {
+            guard.state = HandsFreeLifecycleState::Stopping;
+            true
+        } else {
+            false
+        }
+    };
+    if entered_stopping {
+        sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Stopping));
+        self_exit_reconcile = Some(reconcile_stop_tap(&*backend, false).await);
+    }
+
+    // Always wait for inference_task + sender_task teardown to finish before publishing final state!
     let _ = inference_task.await;
 
-    // Self-exit cleanup: ONLY runs if we were NOT stopped by an explicit `stop()` call AND this
-    // session is still the active session (prevents stale cleanup from ever affecting a replacement).
-    // Crucially, checks & reconciles `stop_tap()` rather than ignoring failure!
-    if !external_stop.load(Ordering::Acquire) {
-        let should_cleanup = {
-            let guard = inner.lock().unwrap();
-            guard.active_session_id == session_id
-        };
-        if should_cleanup {
-            let reconcile_res = reconcile_stop_tap(&*backend, false).await;
-            let mut guard = inner.lock().unwrap();
-            if guard.active_session_id == session_id {
-                guard.active_stop_flag = None;
-                match reconcile_res {
-                    Ok(()) => {
-                        guard.state = HandsFreeLifecycleState::Idle;
-                        drop(guard);
-                        sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
-                    }
-                    Err(err_msg) => {
-                        guard.state = HandsFreeLifecycleState::StopUnconfirmed;
-                        drop(guard);
-                        sink.emit(HandsFreeEvent::State(
-                            HandsFreeLifecycleState::StopUnconfirmed,
-                        ));
-                        sink.emit(HandsFreeEvent::Error(err_msg));
-                    }
+    // Publish final state ONLY if an explicit `stop()` did not take over while we were tearing down!
+    if let Some(reconcile_res) = self_exit_reconcile {
+        let mut guard = inner.lock().unwrap();
+        if !external_stop.load(Ordering::Acquire) && guard.active_session_id == session_id {
+            guard.active_stop_flag = None;
+            match reconcile_res {
+                Ok(()) => {
+                    guard.state = HandsFreeLifecycleState::Idle;
+                    drop(guard);
+                    sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
+                }
+                Err(err_msg) => {
+                    guard.state = HandsFreeLifecycleState::StopUnconfirmed;
+                    drop(guard);
+                    sink.emit(HandsFreeEvent::State(
+                        HandsFreeLifecycleState::StopUnconfirmed,
+                    ));
+                    sink.emit(HandsFreeEvent::Error(err_msg));
                 }
             }
         }
@@ -2439,5 +2472,201 @@ mod tests {
             polls <= 3,
             "expected elapsed-time budget to abort in <= 3 slow timeouts (well below count limit 10), got {polls}"
         );
+    }
+
+    /// Round 19 (capture outage while synthesis is blocked):
+    /// Hold the first conversion at a barrier, fail only capture polls while output stays reachable.
+    /// Before releasing synthesis, the controller MUST already enter `Stopping` and call `stop_tap`
+    /// on the daemon; after release, ZERO late PCM chunks or local previews may be emitted and
+    /// state transitions cleanly to `Idle`.
+    #[tokio::test]
+    async fn capture_outage_during_blocked_synthesis_stops_daemon_before_release_and_drops_late_chunks() {
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let (converter, first_started, first_release) = ControllableConverter::blocking_first();
+        let converter = Arc::new(converter);
+        let (vad, _, _) = RecordingVad::new(true);
+
+        controller
+            .start(
+                fast_config(true, true),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        // Feed one speech burst so synthesis enters and blocks at the barrier
+        backend.enqueue_poll(PollAudioResult {
+            samples_48k: vec![0.5_f32; RNNOISE_FRAME_SIZE * 10],
+            generation: 1,
+            tap_active: true,
+            dropped_blocks: 0,
+        });
+        first_started.notified().await;
+
+        // Fail ONLY capture polls while stop_tap / push_converted_pcm remain reachable
+        backend.set_default_poll_err(Some((
+            "simulated capture poll failure".into(),
+            Duration::ZERO,
+        )));
+
+        // Wait until the controller reports the fatal capture outage & stops the daemon BEFORE release
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if backend.stop_calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            backend.stop_calls.load(Ordering::SeqCst) >= 1,
+            "daemon Stop MUST be called BEFORE blocked synthesis is released"
+        );
+        assert!(
+            !backend.tap_active.load(Ordering::Acquire),
+            "daemon tap MUST be deactivated BEFORE blocked synthesis is released"
+        );
+        assert_eq!(
+            controller.current_state(),
+            HandsFreeLifecycleState::Stopping,
+            "controller MUST stay in Stopping until blocked synthesis finishes teardown"
+        );
+
+        // Release blocked synthesis -> ZERO late PCM chunks and ZERO late local previews may emit!
+        first_release.wait();
+
+        let done_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < done_deadline {
+            if controller.current_state() == HandsFreeLifecycleState::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(controller.current_state(), HandsFreeLifecycleState::Idle);
+        assert!(
+            backend.pushed_pcm.lock().unwrap().is_empty(),
+            "ZERO late PCM chunks may be sent after capture outage aborted worker"
+        );
+        assert!(
+            backend.local_previews.lock().unwrap().is_empty(),
+            "ZERO late local previews may play after capture outage aborted worker"
+        );
+        let events = sink.snapshot();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                HandsFreeEvent::Error(m) if m.contains("Stopping Hands-Free streaming") && m.contains("capture poll failed")
+            )),
+            "expected 'Stopping Hands-Free streaming' fatal error notification, got {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, HandsFreeEvent::Clause(_))),
+            "aborted in-flight synthesis must NOT emit a stale Clause event: {events:?}"
+        );
+    }
+
+    /// Round 19 (concurrent user Stop during fatal capture outage & blocked synthesis):
+    /// When a user clicks Stop while self-exit is already in `Stopping` awaiting a blocked
+    /// conversion, both paths coordinate without duplicate `Idle` publication or late audio chunks,
+    /// and a subsequent deliberate `start()` works cleanly.
+    #[tokio::test]
+    async fn concurrent_user_stop_during_fatal_capture_outage_and_blocked_synthesis_reconciles_cleanly() {
+        let controller = Arc::new(HandsFreeController::new());
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let (converter, first_started, first_release) = ControllableConverter::blocking_first();
+        let converter = Arc::new(converter);
+        let (vad1, _, _) = RecordingVad::new(true);
+
+        controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad1,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        backend.enqueue_poll(PollAudioResult {
+            samples_48k: vec![0.5_f32; RNNOISE_FRAME_SIZE * 10],
+            generation: 1,
+            tap_active: true,
+            dropped_blocks: 0,
+        });
+        first_started.notified().await;
+
+        backend.set_default_poll_err(Some((
+            "simulated capture poll failure".into(),
+            Duration::ZERO,
+        )));
+
+        // Wait until self-exit enters `Stopping` and calls daemon Stop while synthesis is still blocked
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if controller.current_state() == HandsFreeLifecycleState::Stopping
+                && backend.stop_calls.load(Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(controller.current_state(), HandsFreeLifecycleState::Stopping);
+
+        // Concurrent user Stop arrives while self-exit is awaiting blocked synthesis!
+        let ctrl_stop = Arc::clone(&controller);
+        let be_stop = Arc::clone(&backend);
+        let sk_stop = Arc::clone(&sink);
+        let user_stop_task = tokio::spawn(async move { ctrl_stop.stop(be_stop, sk_stop).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        first_release.wait();
+
+        let res = user_stop_task.await.unwrap().unwrap();
+        assert_eq!(res, HandsFreeLifecycleState::Idle);
+        assert_eq!(controller.current_state(), HandsFreeLifecycleState::Idle);
+        assert!(
+            backend.pushed_pcm.lock().unwrap().is_empty(),
+            "ZERO late PCM chunks may be transmitted under concurrent Stop"
+        );
+
+        let idle_events = sink
+            .snapshot()
+            .iter()
+            .filter(|e| matches!(e, HandsFreeEvent::State(HandsFreeLifecycleState::Idle)))
+            .count();
+        assert_eq!(
+            idle_events, 1,
+            "concurrent user Stop + fatal self-exit must publish exactly ONE final Idle transition"
+        );
+
+        // Next deliberate session starts cleanly
+        backend.set_default_poll_err(None);
+        let (vad2, _, _) = RecordingVad::new(true);
+        let st = controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad2,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, HandsFreeLifecycleState::Running);
+        controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
     }
 }
