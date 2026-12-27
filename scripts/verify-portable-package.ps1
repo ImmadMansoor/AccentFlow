@@ -108,7 +108,7 @@ function Register-OwnedProcess {
 }
 
 function Stop-OwnedProcesses {
-    foreach ($entry in @($ownedHandles)) {
+    foreach ($entry in $ownedHandles.ToArray()) {
         try {
             $proc = $entry.Process
             if ($proc -and -not $proc.HasExited) {
