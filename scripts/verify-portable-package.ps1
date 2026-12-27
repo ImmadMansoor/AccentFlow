@@ -125,8 +125,9 @@ try {
         }
     }
     $manifestNamesSorted = @($seenNames | Sort-Object)
-    if (($manifestNamesSorted -join "|") -ne ($expectedPayload -join "|")) {
-        throw "Incomplete or unexpected SHA256SUMS.txt entries! Manifest=[$($manifestNamesSorted -join ', ')] Expected=[$($expectedPayload -join ', ')]"
+    $expectedPayloadSorted = @($expectedPayload | Sort-Object)
+    if (($manifestNamesSorted -join "|") -ne ($expectedPayloadSorted -join "|")) {
+        throw "Incomplete or unexpected SHA256SUMS.txt entries! Manifest=[$($manifestNamesSorted -join ', ')] Expected=[$($expectedPayloadSorted -join ', ')]"
     }
     Write-Host "Verified exact $($manifestNamesSorted.Count) distinct SHA-256 manifest entries." -ForegroundColor Green
 
