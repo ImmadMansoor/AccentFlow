@@ -19,7 +19,7 @@ pub fn is_virtual_cable_name(name: &str) -> bool {
 /// (`CABLE In 16ch`) when auto-selecting an unset output. Explicit user choices are always preserved.
 pub fn is_preferred_stereo_virtual_cable(name: &str) -> bool {
     let lower = name.to_lowercase();
-    is_virtual_cable_name(name) && !lower.contains("16ch")
+    lower.starts_with("cable input (vb-audio virtual cable)")
 }
 
 fn inspect_device(
@@ -200,5 +200,59 @@ pub fn build_diagnostics(
         bluetooth_hfp_warning,
         sample_rate_mismatch,
         items,
+    }
+}
+
+/// The tone test supports the standard VB-CABLE pair only. Do not infer a
+/// pairing from enumeration order, or replace a missing explicit selection.
+pub fn loopback_pair<'a>(
+    devices: &'a DeviceList,
+    requested: Option<&str>,
+) -> Result<(&'a AudioDeviceInfo, &'a AudioDeviceInfo), &'static str> {
+    let mut outputs = devices.outputs.iter().filter(|d| {
+        d.is_virtual_cable && d.channels == 2
+            && d.name.eq_ignore_ascii_case("CABLE Input (VB-Audio Virtual Cable)")
+    });
+    let mut inputs = devices.inputs.iter().filter(|d| {
+        d.is_virtual_cable && d.name.eq_ignore_ascii_case("CABLE Output (VB-Audio Virtual Cable)")
+    });
+    let output = outputs.next().ok_or("Standard stereo VB-CABLE Input unavailable")?;
+    let input = inputs.next().ok_or("Standard VB-CABLE Output unavailable")?;
+    if outputs.next().is_some() || inputs.next().is_some() {
+        return Err("Multiple VB-CABLE pairs detected. Resolve duplicate devices before testing.");
+    }
+    if requested.is_some_and(|id| id != output.id) {
+        return Err("Select the standard stereo VB-CABLE Input before testing.");
+    }
+    Ok((output, input))
+}
+
+#[cfg(test)]
+mod cable_tests {
+    use super::*;
+
+    #[test]
+    fn cable_test_rejects_speakers_stale_ids_and_ambiguous_pairs() {
+        let device = |id: &str, name: &str| AudioDeviceInfo {
+            id: id.into(), name: name.into(), channels: 2, sample_rate: 48000,
+            is_virtual_cable: is_virtual_cable_name(name),
+            is_bluetooth_hfp: false, is_default: false,
+        };
+        let mut list = DeviceList {
+            inputs: vec![device("in", "CABLE Output (VB-Audio Virtual Cable)")],
+            outputs: vec![
+                device("speaker", "Speakers (Realtek)"),
+                device("multi", "CABLE In 16ch (VB-Audio Virtual Cable)"),
+                device("out", "CABLE Input (VB-Audio Virtual Cable)"),
+            ],
+        };
+        for id in ["speaker", "stale", "multi", ""] {
+            assert!(loopback_pair(&list, Some(id)).is_err());
+        }
+        assert_eq!(loopback_pair(&list, Some("out")).unwrap().1.id, "in");
+        list.inputs.push(list.inputs[0].clone());
+        assert!(loopback_pair(&list, None).is_err());
+        list.inputs.clear();
+        assert!(loopback_pair(&list, None).is_err());
     }
 }

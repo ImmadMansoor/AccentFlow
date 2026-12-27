@@ -958,13 +958,16 @@ fn is_live_phrase_warm(state: State<'_, LivePhraseState>) -> bool {
 }
 
 #[tauri::command]
-async fn live_phrase_ptt_start(state: State<'_, LivePhraseState>) -> Result<(), String> {
+async fn live_phrase_ptt_start(
+    route_to_virtual: bool,
+    state: State<'_, LivePhraseState>,
+) -> Result<(), String> {
     if state.handsfree.current_state() != HandsFreeLifecycleState::Idle {
         return Err(
             "Stop Hands-Free Live Streaming before using Push-to-Speak.".into(),
         );
     }
-    match send_to_daemon(DaemonCommand::StartPhraseCapture).await? {
+    match send_to_daemon(DaemonCommand::StartPhraseCapture { route_to_virtual }).await? {
         DaemonResponse::PhraseCaptureStarted { generation } => {
             *state.active_take_generation.lock().unwrap() = Some(generation);
             Ok(())

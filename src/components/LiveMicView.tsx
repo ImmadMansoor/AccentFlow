@@ -281,7 +281,7 @@ export const LiveMicView: React.FC<Props> = ({
                     className="w-full rounded-xl border border-slate-700/80 bg-[#0b0f19] px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
                   >
                     <option value="">-- Select Explicit Virtual Cable (No Speaker Fallback) --</option>
-                    {devices.outputs.map((dev) => (
+                    {devices.outputs.filter((dev) => dev.is_virtual_cable).map((dev) => (
                       <option key={dev.id} value={dev.id}>
                         {dev.is_virtual_cable ? "★ " : ""}
                         {dev.name} ({dev.sample_rate / 1000} kHz)

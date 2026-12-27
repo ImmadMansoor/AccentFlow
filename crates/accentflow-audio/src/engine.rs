@@ -20,7 +20,7 @@ use wasapi::{
     get_default_device, Device, DeviceCollection, Direction, SampleType, ShareMode, WaveFormat,
 };
 
-use crate::devices::{is_preferred_stereo_virtual_cable, is_virtual_cable_name, list_audio_devices};
+use crate::devices::{loopback_pair, is_virtual_cable_name, list_audio_devices};
 use crate::mixer::{
     ExclusiveOutputMixer, StreamingToCanonicalResampler, CONVERTED_RINGBUF_CAPACITY_SAMPLES,
     RINGBUF_CAPACITY_SAMPLES,
@@ -293,7 +293,7 @@ impl AudioEngine {
                 )
             })?;
             // Validate explicit virtual render device exists (NEVER fall back to default speakers)
-            let _ = find_explicit_device(&Direction::Render, target)?;
+            let _ = virtual_render_device(target)?;
         }
 
         let initial_mode = if virtual_routing {
@@ -353,6 +353,13 @@ impl AudioEngine {
             }
         }
 
+        if mode != OutputMode::Muted && mode != self.shared.current_mode()
+            && (self.shared.live_tap_active.load(Ordering::Acquire)
+                || self.shared.phrase_capture.lock().unwrap().is_some())
+        {
+            return Err(AudioError::RoutingConflict("Stop active capture before changing routes.".into()));
+        }
+
         let requested_id = output_id
             .filter(|s| !s.trim().is_empty())
             .or_else(|| self.shared.telemetry.lock().unwrap().active_output_id.clone());
@@ -364,7 +371,7 @@ impl AudioEngine {
                 )
             })?;
             // Strict non-fallback lookup: never silently route to speakers!
-            let _ = find_explicit_device(&Direction::Render, target_id)?;
+            let _ = virtual_render_device(target_id)?;
 
             let needs_cluster = match &self.render_cluster {
                 Some(c) => c.output_id != target_id,
@@ -605,16 +612,30 @@ impl AudioEngine {
         Ok(())
     }
 
+    fn require_phrase_mode(&self, virtual_call: bool) -> Result<(), AudioError> {
+        let required = if virtual_call { OutputMode::Converted } else { OutputMode::Muted };
+        if self.shared.current_mode() != required
+            || !self.shared.flush_confirmed.load(Ordering::Acquire)
+        {
+            let mode = if virtual_call { "Converted Accent" } else { "Muted" };
+            return Err(AudioError::RoutingConflict(format!(
+                "Wait for confirmed {mode} cable mode before starting this phrase."
+            )));
+        }
+        Ok(())
+    }
+
     /// Phase 3 Live Phrase Mode: start capturing clean 48 kHz broadcast speech into a preallocated
     /// 15-second buffer (zero reallocation on the real-time capture thread) and return the daemon's
     /// current output generation token so stale in-flight takes cannot play after an intervening mute.
-    pub fn start_phrase_capture(&self) -> Result<u64, AudioError> {
+    pub fn start_phrase_capture(&self, route_to_virtual: bool) -> Result<u64, AudioError> {
         {
             let t = self.shared.telemetry.lock().unwrap();
             if t.status != EngineStatus::Running {
                 return Err(AudioError::NotRunning);
             }
         }
+        self.require_phrase_mode(route_to_virtual)?;
         let gen = self.shared.current_generation();
         *self.shared.phrase_capture.lock().unwrap() =
             Some(Vec::with_capacity(MAX_PHRASE_CAPTURE_SAMPLES));
@@ -672,12 +693,7 @@ impl AudioEngine {
                 return Err(AudioError::NotRunning);
             }
         }
-        if !allow_when_muted && self.shared.current_mode() != OutputMode::Converted {
-            return Err(AudioError::RoutingConflict(
-                "Virtual Cable Output Mode must be 'Converted Accent' to start virtual Hands-Free Live Mode. Switch the cable to Converted Accent, or disable Virtual Mic routing for local-only speaker preview."
-                    .into(),
-            ));
-        }
+        self.require_phrase_mode(!allow_when_muted)?;
         self.shared.live_tap_dropped_blocks.store(0, Ordering::Relaxed);
         *self.shared.live_tap_buf.lock().unwrap() = Some(LiveTapBuffer {
             blocks: VecDeque::with_capacity(LIVE_TAP_MAX_BLOCKS),
@@ -900,6 +916,15 @@ impl AudioEngine {
         preview_on_speakers: bool,
         expected_generation: Option<u64>,
     ) -> Result<(), AudioError> {
+        if !route_to_virtual && preview_on_speakers {
+            // Hands-free monitoring uses a separate local-only WAV even in Live Call.
+            let monitor = self.shared.current_mode() == OutputMode::Converted
+                && self.shared.live_tap_active.load(Ordering::Acquire)
+                && !self.shared.live_tap_allow_when_muted.load(Ordering::Acquire);
+            if !monitor {
+                self.require_phrase_mode(false)?;
+            }
+        }
         let mut reader = hound::WavReader::open(wav_path)
             .map_err(|e| AudioError::Recorder(format!("Failed to open WAV {wav_path}: {e}")))?;
         let spec = reader.spec();
@@ -939,7 +964,7 @@ impl AudioEngine {
             })?;
 
             // Re-verify explicit virtual endpoint exists before queuing (never fall back to speakers!)
-            find_explicit_device(&Direction::Render, &cluster.output_id).map_err(|e| {
+            virtual_render_device(&cluster.output_id).map_err(|e| {
                 self.shared.telemetry.lock().unwrap().last_playback_error = Some(e.to_string());
                 e
             })?;
@@ -1016,6 +1041,16 @@ impl AudioEngine {
         Ok(())
     }
 
+    /// Isolated render-only session. No physical microphone or DSP capture thread.
+    pub fn cable_probe(output_id: &str) -> Result<Self, AudioError> {
+        loopback_pair(&list_audio_devices(), Some(output_id))
+            .map_err(|msg| AudioError::DeviceNotFound(msg.into()))?;
+        let mut probe = Self::new();
+        probe.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
+        probe.set_output_mode(OutputMode::Converted, Some(output_id.to_owned()))?;
+        Ok(probe)
+    }
+
     /// Explicit user-triggered local virtual cable check (`CABLE Input -> CABLE Output`):
     /// Plays a short 440 Hz tone through the live `OutputMode::Converted` render path (never speakers)
     /// while capturing `CABLE Output`, proving locally whether audio traverses VB-Cable.
@@ -1023,46 +1058,20 @@ impl AudioEngine {
         &mut self,
         output_id: Option<String>,
     ) -> Result<VirtualCableLoopbackResult, AudioError> {
-        let devs = list_audio_devices();
-        let requested = output_id.filter(|s| !s.trim().is_empty());
-        let cable_in = requested
-            .as_deref()
-            .and_then(|id| devs.outputs.iter().find(|d| d.id == id))
-            .or_else(|| {
-                devs.outputs
-                    .iter()
-                    .find(|d| is_preferred_stereo_virtual_cable(&d.name))
-            })
-            .or_else(|| devs.outputs.iter().find(|d| d.is_virtual_cable))
-            .ok_or_else(|| {
-                AudioError::DeviceNotFound(
-                    "No VB-Cable render endpoint (CABLE Input) detected. Install VB-Cable first."
-                        .into(),
-                )
-            })?
-            .clone();
-
-        let cable_out = devs
-            .inputs
-            .iter()
-            .find(|d| d.name.to_lowercase().contains("cable output"))
-            .ok_or_else(|| {
-                AudioError::DeviceNotFound(
-                    "No VB-Cable capture endpoint (CABLE Output) detected. Check Windows Sound Recording devices."
-                        .into(),
-                )
-            })?
-            .clone();
-
-        let prev_tel = self.get_telemetry();
-        let was_running = prev_tel.status == EngineStatus::Running
-            || prev_tel.status == EngineStatus::RecoveringHotPlug;
-        let prev_mode = prev_tel.output_mode;
-
-        if !was_running {
-            self.start(prev_tel.active_input_id.clone(), Some(cable_in.id.clone()), false)?;
+        let tel = self.get_telemetry();
+        if tel.output_mode == OutputMode::Enhanced || tel.phrase_capturing
+            || tel.converted_playback_active || self.shared.live_tap_active.load(Ordering::Acquire)
+        {
+            return Err(AudioError::RoutingConflict(
+                "Stop active audio and mute Enhanced mic before testing the cable.".into(),
+            ));
         }
-        self.set_output_mode(OutputMode::Converted, Some(cable_in.id.clone()))?;
+        let devs = list_audio_devices();
+        let (cable_in, cable_out) = loopback_pair(&devs, output_id.as_deref())
+            .map_err(|msg| AudioError::DeviceNotFound(msg.into()))?;
+        // Never borrow or reconfigure the user's session. Drop closes this
+        // independent renderer on every exit path, including failed setup.
+        let probe = Self::cable_probe(&cable_in.id)?;
 
         let cap_stop = Arc::new(AtomicBool::new(false));
         let cap_buf = Arc::new(Mutex::new(Vec::<f32>::new()));
@@ -1103,22 +1112,13 @@ impl AudioEngine {
             tone.push(0.45 * env * (2.0 * std::f32::consts::PI * 440.0 * t).sin());
         }
 
-        let gen = self.shared.current_generation();
-        let push_res = self.push_converted_pcm(gen, sr_in, &tone, true);
+        let gen = probe.shared.current_generation();
+        let push_res = probe.push_converted_pcm(gen, sr_in, &tone, true);
         thread::sleep(Duration::from_millis(820));
 
         cap_stop.store(true, Ordering::Release);
-        let _ = cap_handle.join();
-
-        let tel_after = self.get_telemetry();
-
-        // Restore safe state: mute if previously muted, stop if previously stopped (never auto-enable Enhanced!)
-        if !was_running {
-            self.stop();
-        } else if prev_mode == OutputMode::Muted {
-            let _ = self.set_output_mode(OutputMode::Muted, None);
-        }
-
+        cap_handle.join().map_err(|_| AudioError::Wasapi("Cable capture stopped unexpectedly".into()))?;
+        let tel_after = probe.get_telemetry();
         push_res?;
         if let Some(err) = cap_err.lock().unwrap().take() {
             return Err(AudioError::Wasapi(format!(
@@ -1131,8 +1131,9 @@ impl AudioEngine {
         let sr_out = *cap_sr.lock().unwrap();
         let peak_amplitude = captured.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         let tone_amplitude = goertzel_amplitude(&captured, sr_out, 440.0);
-        let passed =
-            peak_amplitude > 0.12 && tone_amplitude > 0.06 && tel_after.render_stream_healthy;
+        let passed = captured.len() >= sr_out as usize * 3 / 4
+            && peak_amplitude > 0.12 && tone_amplitude > 0.06
+            && tel_after.render_stream_healthy && tel_after.render_frames_submitted > 0;
 
         let detail = if passed {
             format!(
@@ -1148,8 +1149,8 @@ impl AudioEngine {
 
         Ok(VirtualCableLoopbackResult {
             passed,
-            cable_in_name: cable_in.name,
-            cable_out_name: cable_out.name,
+            cable_in_name: cable_in.name.clone(),
+            cable_out_name: cable_out.name.clone(),
             peak_amplitude,
             tone_amplitude,
             render_stream_healthy: tel_after.render_stream_healthy,
@@ -1213,9 +1214,7 @@ fn capture_loopback_endpoint(
     let mut raw = VecDeque::<u8>::with_capacity(block_align * 1024);
     while !stop.load(Ordering::Acquire) {
         let _ = ev.wait_for_event(40);
-        if cap.read_from_device_to_deque(&mut raw).is_err() {
-            continue;
-        }
+        cap.read_from_device_to_deque(&mut raw).map_err(|e| AudioError::Wasapi(e.to_string()))?;
         let mut mono_batch = Vec::new();
         while raw.len() >= block_align {
             let mut sum = 0.0_f32;
@@ -1239,6 +1238,17 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn virtual_render_device(id: &str) -> Result<Device, AudioError> {
+    let device = find_explicit_device(&Direction::Render, id)?;
+    let name = device.get_friendlyname().map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    if !is_virtual_cable_name(&name) {
+        return Err(AudioError::RoutingConflict(
+            "Select a virtual microphone output instead of speakers or headphones.".into(),
+        ));
+    }
+    Ok(device)
 }
 
 /// Strict explicit device lookup used for ALL virtual microphone routing.
@@ -1727,7 +1737,7 @@ fn run_render_session(
     *shared.render_last_turn_peak.lock().unwrap() = 0.0;
 
     // STRICT explicit lookup — NEVER fall back to default speakers!
-    let device = find_explicit_device(&Direction::Render, output_id)?;
+    let device = virtual_render_device(output_id)?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| AudioError::Wasapi(e.to_string()))?;
@@ -2454,13 +2464,37 @@ mod tests {
     }
 
     #[test]
+    fn practice_requires_acknowledged_mute_and_blocks_live_route_changes() {
+        let mut eng = AudioEngine::new();
+        eng.set_status_running_for_test();
+        for mode in [OutputMode::Enhanced, OutputMode::Converted] {
+            eng.advance_mode_for_test(mode);
+            assert!(matches!(
+                eng.inject_audio_file("unused.wav", false, true, None),
+                Err(AudioError::RoutingConflict(_))
+            ));
+            assert!(eng.start_phrase_capture(false).is_err());
+            assert!(eng.start_live_stream_tap(true).is_err());
+        }
+        eng.shared.advance_generation(OutputMode::Muted, true);
+        assert!(eng.start_phrase_capture(false).is_err());
+        assert!(eng.start_live_stream_tap(true).is_err());
+        eng.advance_mode_for_test(OutputMode::Muted);
+        eng.start_phrase_capture(false).unwrap();
+        assert!(matches!(eng.set_output_mode(OutputMode::Enhanced, None), Err(AudioError::RoutingConflict(_))));
+        eng.cancel_phrase_capture();
+        eng.start_live_stream_tap(true).unwrap();
+        assert!(matches!(eng.set_output_mode(OutputMode::Converted, None), Err(AudioError::RoutingConflict(_))));
+    }
+
+    #[test]
     fn cancelling_ptt_preserves_handsfree_tap() {
         let eng = AudioEngine::new();
         eng.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
         eng.shared.advance_generation(OutputMode::Converted, false);
         eng.start_live_stream_tap(false).unwrap();
 
-        eng.start_phrase_capture().unwrap();
+        eng.start_phrase_capture(true).unwrap();
         eng.cancel_phrase_capture();
 
         assert!(

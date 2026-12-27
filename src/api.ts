@@ -116,7 +116,7 @@ export const daemonApi = {
   warmupLivePhrase: () => invoke<boolean>("warmup_live_phrase"),
   unloadLivePhrase: () => invoke<boolean>("unload_live_phrase"),
   isLivePhraseWarm: () => invoke<boolean>("is_live_phrase_warm"),
-  livePhrasePttStart: () => invoke<void>("live_phrase_ptt_start"),
+  livePhrasePttStart: (routeToVirtual: boolean) => invoke<void>("live_phrase_ptt_start", { routeToVirtual }),
   livePhrasePttCancel: () => invoke<void>("live_phrase_ptt_cancel"),
   livePhrasePttStop: (
     voiceId: string,

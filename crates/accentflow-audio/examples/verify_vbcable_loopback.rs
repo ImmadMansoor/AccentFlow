@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use accentflow_audio::devices::{is_preferred_stereo_virtual_cable, list_audio_devices};
+use accentflow_audio::devices::{list_audio_devices, loopback_pair};
 use accentflow_audio::AudioEngine;
 use accentflow_protocol::{OutputMode, CANONICAL_SAMPLE_RATE};
 use wasapi::{DeviceCollection, Direction, SampleType, ShareMode};
@@ -122,17 +122,8 @@ fn capture_cable_output(
 /// Tests 3 consecutive converted turns on `CABLE Input -> CABLE Output` + Mute/Cancel flush.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let devs = list_audio_devices();
-    let cable_in = devs
-        .outputs
-        .iter()
-        .find(|d| is_preferred_stereo_virtual_cable(&d.name))
-        .or_else(|| devs.outputs.iter().find(|d| d.is_virtual_cable))
-        .ok_or("No VB-Cable render endpoint (CABLE Input) found")?;
-    let cable_out = devs
-        .inputs
-        .iter()
-        .find(|d| d.name.to_lowercase().contains("cable output"))
-        .ok_or("No VB-Cable capture endpoint (CABLE Output) found")?;
+    let (cable_in, cable_out) = loopback_pair(&devs, None)?;
+    let mut engine = AudioEngine::cable_probe(&cable_in.id)?;
 
     println!("=== ACCENTFLOW PHYSICAL VB-CABLE LOOPBACK VERIFIER ===");
     println!("Render : {} ({} Hz, {} ch)", cable_in.name, cable_in.sample_rate, cable_in.channels);
@@ -149,9 +140,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         thread::spawn(move || capture_cable_output(id, st, b, sr))
     };
 
-    let mut engine = AudioEngine::new();
-    engine.start(None, Some(cable_in.id.clone()), false)?;
-    engine.set_output_mode(OutputMode::Converted, Some(cable_in.id.clone()))?;
     thread::sleep(Duration::from_millis(200));
 
     let freqs = [440.0_f32, 660.0_f32, 880.0_f32];
@@ -182,7 +170,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let peak = captured.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         let amp_target = tone_amplitude(&captured, sr, freq);
         let tel = engine.get_telemetry();
-        let pass = peak > 0.15 && amp_target > 0.08 && tel.render_stream_healthy;
+        let pass = saw_active && captured.len() >= sr as usize
+            && peak > 0.15 && amp_target > 0.08 && tel.render_stream_healthy;
         if !pass {
             all_passed = false;
         }
@@ -202,36 +191,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = std::fs::remove_file(&wav);
     }
 
-    // Mute / Cancel mid-playback verification
-    let long_wav = tmp_dir.join("turn-mute.wav");
-    write_test_tone_wav(&long_wav, 520.0, 2.0);
-    let gen = engine.get_telemetry().output_generation;
-    engine.inject_audio_file(&long_wav.to_string_lossy(), true, false, Some(gen))?;
-    thread::sleep(Duration::from_millis(250));
-    engine.set_output_mode(OutputMode::Muted, None)?;
-    thread::sleep(Duration::from_millis(180));
-    cap_buf.lock().unwrap().clear();
-    thread::sleep(Duration::from_millis(400));
-    let post_mute_peak = cap_buf
-        .lock()
-        .unwrap()
-        .iter()
-        .fold(0.0_f32, |m, &s| m.max(s.abs()));
-    let mute_pass = post_mute_peak < 0.01;
-    if !mute_pass {
-        all_passed = false;
+    // Prove the tone was present before each action. Preserve the transition
+    // window so a late mute cannot be hidden by clearing the capture buffer.
+    for action in ["Cancel", "Mute"] {
+        let wav = tmp_dir.join(format!("turn-{action}.wav"));
+        write_test_tone_wav(&wav, 520.0, 2.0);
+        cap_buf.lock().unwrap().clear();
+        let gen = engine.get_telemetry().output_generation;
+        engine.inject_audio_file(&wav.to_string_lossy(), true, false, Some(gen))?;
+        thread::sleep(Duration::from_millis(400));
+        let boundary = cap_buf.lock().unwrap().len();
+        if action == "Mute" {
+            engine.set_output_mode(OutputMode::Muted, None)?;
+        } else {
+            engine.cancel_converted_playback()?;
+        }
+        thread::sleep(Duration::from_millis(600));
+        let resume = cap_buf.lock().unwrap().len();
+        if action == "Mute" {
+            engine.set_output_mode(OutputMode::Converted, Some(cable_in.id.clone()))?;
+        }
+        thread::sleep(Duration::from_millis(400));
+        let sr = *cap_sr.lock().unwrap();
+        let samples = cap_buf.lock().unwrap().clone();
+        let pass = engine.get_telemetry().render_stream_healthy
+            && stop_observed(&samples, sr, boundary, resume);
+        all_passed &= pass;
+        println!("{action}: {} ({} frames before, {} after, {} after resume)",
+            if pass { "PASS" } else { "FAIL or insufficient capture" },
+            boundary, resume - boundary, samples.len() - resume);
+        let _ = std::fs::remove_file(wav);
     }
-    println!(
-        "Post-Mute silence check: peak={:.4} -> {}",
-        post_mute_peak,
-        if mute_pass { "PASS" } else { "FAIL" }
-    );
-    let _ = std::fs::remove_file(&long_wav);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     engine.stop();
     cap_stop.store(true, Ordering::Release);
-    let _ = cap_handle.join();
+    cap_handle.join().map_err(|_| "Capture worker failed")?;
 
     if all_passed {
         println!("=== ALL PHYSICAL VB-CABLE LOOPBACK CHECKS PASSED ===");
@@ -239,4 +234,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Err("One or more VB-Cable loopback checks failed".into())
     }
+}
+
+fn stop_observed(samples: &[f32], rate: u32, boundary: usize, resume: usize) -> bool {
+    let sr = rate as usize;
+    // Allow 180 ms for queued driver audio, then require silence through resume.
+    sr > 0 && boundary >= sr * 3 / 10 && resume >= boundary + sr / 2
+        && samples.len() >= resume + sr * 3 / 10
+        && tone_amplitude(&samples[..boundary], rate, 520.0) > 0.08
+        && samples[boundary + sr * 180 / 1000..].iter().all(|v| v.abs() < 0.01)
+}
+
+#[test]
+fn stop_requires_tone_capture_coverage_and_no_late_replay() {
+    let mut samples = vec![0.0; 14000];
+    assert!(!stop_observed(&[], 10000, 0, 0));
+    assert!(!stop_observed(&samples, 10000, 4000, 10000));
+    for (i, v) in samples[..4000].iter_mut().enumerate() {
+        *v = 0.45 * (std::f32::consts::TAU * 520.0 * i as f32 / 10000.0).sin();
+    }
+    assert!(stop_observed(&samples, 10000, 4000, 10000));
+    assert!(!stop_observed(&samples[..11000], 10000, 4000, 10000));
+    samples[12000] = 0.25;
+    assert!(!stop_observed(&samples, 10000, 4000, 10000));
 }

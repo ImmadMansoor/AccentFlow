@@ -206,9 +206,9 @@ fn handle_command(
                 },
             }
         }
-        DaemonCommand::StartPhraseCapture => {
+        DaemonCommand::StartPhraseCapture { route_to_virtual } => {
             let guard = engine.lock().unwrap();
-            match guard.start_phrase_capture() {
+            match guard.start_phrase_capture(route_to_virtual) {
                 Ok(generation) => DaemonResponse::PhraseCaptureStarted { generation },
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),

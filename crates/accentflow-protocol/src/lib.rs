@@ -323,7 +323,7 @@ pub enum DaemonCommand {
     /// Immediately cancel pending/playing converted speech, increment generation, and flush output FIFO.
     CancelConvertedPlayback,
     /// Phase 3 Live Phrase Mode (1-2s): start capturing clean denoised broadcast speech
-    StartPhraseCapture,
+    StartPhraseCapture { route_to_virtual: bool },
     /// Phase 3 Live Phrase Mode: stop capture and write a 48 kHz mono WAV ready for ASR
     StopPhraseCapture {
         output_path: String,

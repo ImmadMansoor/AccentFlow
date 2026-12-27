@@ -1,5 +1,5 @@
 import { DownloadStatus, useModelDownloads } from "./useModelDownloads";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Cpu,
   Film,
@@ -114,8 +114,8 @@ export const App: React.FC = () => {
       setSelectedOutputId((prev) => {
         if (prev) return prev;
         const stereoVb = devs.outputs.find(
-          (o) => o.is_virtual_cable && !o.name.toLowerCase().includes("16ch")
-        );
+          (o) => o.channels === 2 && o.name.toLowerCase() === "cable input (vb-audio virtual cable)"
+        ) ?? devs.outputs.find((o) => o.is_virtual_cable && o.channels === 2);
         const anyVb = stereoVb ?? devs.outputs.find((o) => o.is_virtual_cable);
         return anyVb ? anyVb.id : "";
       });
@@ -128,81 +128,66 @@ export const App: React.FC = () => {
     refreshDevicesAndDiagnostics();
   }, [refreshDevicesAndDiagnostics]);
 
-  // Own authoritative Hands-Free session snapshot at App level so active state & Stop control
-  // stay visible and accurate across all tabs and reloads.
+  // Keep one owner for session state. Ignore late reads after a newer event.
+  const snapshotVersion = useRef(0);
+  const refreshHandsFreeSnapshot = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const version = ++snapshotVersion.current;
+    try {
+      const snapshot = await daemonApi.getHandsFreeSessionSnapshot();
+      if (version !== snapshotVersion.current) return;
+      setHandsFreeSnapshot(snapshot);
+      setHandsFreeSnapshotKnown(true);
+    } catch (err) {
+      if (version === snapshotVersion.current) setHandsFreeSnapshotKnown(false);
+      throw err;
+    }
+  }, []);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
-    let unlistenSnap: (() => void) | undefined;
-    let unlistenState: (() => void) | undefined;
-
-    daemonApi
-      .getHandsFreeSessionSnapshot()
-      .then((snap) => {
-        if (active) {
-          setHandsFreeSnapshot(snap);
-          setHandsFreeSnapshotKnown(true);
-        }
-      })
-      .catch(() => {
-        if (active) setHandsFreeSnapshotKnown(false);
-      });
-
-    daemonApi
-      .onHandsFreeSnapshot((snap) => {
-        if (active) {
-          setHandsFreeSnapshot(snap);
-          setHandsFreeSnapshotKnown(true);
-        }
-      })
-      .then((fn) => {
-        unlistenSnap = fn;
-      });
-
-    daemonApi
-      .onHandsFreeState((st) => {
-        if (active) {
-          setHandsFreeSnapshot((prev) => ({
-            ...prev,
-            state: st,
-            ...(st === "idle"
-              ? { voice_id: null, route_to_virtual: false, preview_on_speakers: false }
-              : {}),
-          }));
-          setHandsFreeSnapshotKnown(true);
-        }
-      })
-      .then((fn) => {
-        unlistenState = fn;
-      });
-
+    const subscriptions = [
+      daemonApi.onHandsFreeSnapshot((snapshot) => {
+        if (!active) return;
+        snapshotVersion.current++;
+        setHandsFreeSnapshot(snapshot);
+        setHandsFreeSnapshotKnown(true);
+      }),
+      daemonApi.onHandsFreeState((state) => {
+        if (!active) return;
+        snapshotVersion.current++;
+        setHandsFreeSnapshot((prev) => state === "idle"
+          ? EMPTY_HANDSFREE_SNAPSHOT
+          : { ...prev, state });
+        if (state === "idle") setHandsFreeSnapshotKnown(true);
+      }),
+    ];
+    // Subscribe before reading so a transition during initialization is observed.
+    void Promise.allSettled(subscriptions).then(() => {
+      if (active) void refreshHandsFreeSnapshot().catch(() => {});
+    });
     return () => {
       active = false;
-      unlistenSnap?.();
-      unlistenState?.();
+      snapshotVersion.current++;
+      subscriptions.forEach((sub) => void sub.then((stop) => stop(), () => {}));
     };
-  }, []);
+  }, [refreshHandsFreeSnapshot]);
 
   const handleStopHandsFreeGlobal = useCallback(async () => {
     if (!isTauriRuntime() || sidebarStoppingHf) return;
     setSidebarStoppingHf(true);
     try {
       await daemonApi.stopHandsFreeLiveAccent();
-      const snap = await daemonApi.getHandsFreeSessionSnapshot();
-      setHandsFreeSnapshot(snap);
-      setHandsFreeSnapshotKnown(true);
     } catch {
-      try {
-        const snap = await daemonApi.getHandsFreeSessionSnapshot();
-        setHandsFreeSnapshot(snap);
-        setHandsFreeSnapshotKnown(true);
-      } catch {
-        setHandsFreeSnapshot((prev) => ({ ...prev, state: "stop_unconfirmed" }));
-      }
+      // Reconcile failures with the authoritative state below.
     } finally {
+      await refreshHandsFreeSnapshot().catch(() =>
+        setHandsFreeSnapshot((prev) => ({ ...prev, state: "stop_unconfirmed" }))
+      );
       setSidebarStoppingHf(false);
     }
-  }, [sidebarStoppingHf]);
+  }, [sidebarStoppingHf, refreshHandsFreeSnapshot]);
 
   // Poll live telemetry at 20 Hz while UI window is open
   useEffect(() => {
@@ -290,6 +275,9 @@ export const App: React.FC = () => {
       const tel = await daemonApi.setOutputMode(mode, targetOut);
       setTelemetry(tel);
       setVirtualRouting(tel.output_mode === "enhanced");
+      if (tel.output_mode !== mode || (mode === "converted" && tel.active_output_id !== targetOut)) {
+        throw new Error("The audio engine did not confirm the selected route. Retry before speaking.");
+      }
     } catch (err) {
       setTelemetry((prev) => ({
         ...prev,
@@ -320,6 +308,7 @@ export const App: React.FC = () => {
     );
     setTelemetry(tel);
     setVirtualRouting(false);
+    if (tel.output_mode !== "muted") throw new Error("Microphone started without confirmed mute.");
     const diag = await daemonApi.getDiagnostics();
     setDiagnostics(diag);
   };
@@ -557,12 +546,7 @@ export const App: React.FC = () => {
               selectedOutputId={selectedOutputId}
               handsFreeSnapshot={handsFreeSnapshot}
               handsFreeSnapshotKnown={handsFreeSnapshotKnown}
-              onRefreshHandsFreeSnapshot={async () => {
-                if (!isTauriRuntime()) return;
-                const snap = await daemonApi.getHandsFreeSessionSnapshot();
-                setHandsFreeSnapshot(snap);
-                setHandsFreeSnapshotKnown(true);
-              }}
+              onRefreshHandsFreeSnapshot={refreshHandsFreeSnapshot}
               onEnsureEngineStartedMuted={handleEnsureEngineStartedMuted}
               onRefreshDevices={refreshDevicesAndDiagnostics}
               onOpenVbCableDownload={handleOpenVbCableDownload}
