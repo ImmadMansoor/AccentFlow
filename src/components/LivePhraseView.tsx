@@ -1,3 +1,4 @@
+import { WorkspaceHeader } from "./WorkspaceHeader";
 import type { ModelDownloads } from "../useModelDownloads";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -577,26 +578,10 @@ export const LivePhraseView: React.FC<Props> = ({
 
   return (
     <div className="space-y-5">
-      {/* Banner + Warmup Action */}
-      <div className="rounded-2xl border border-cyan-500/30 bg-gradient-to-r from-cyan-500/10 via-[#111622] to-indigo-500/10 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="max-w-2xl">
-            <div className="mb-1.5 inline-flex items-center gap-2 rounded-full bg-cyan-500/15 px-3 py-1 text-xs font-semibold text-cyan-300">
-              <Radio className="h-3.5 w-3.5" />
-              Push-to-Speak Phrase Mode • Warm Post-Release Conversion (CPU-Only, 0 VRAM)
-            </div>
-            <h2 className="text-lg font-bold text-slate-100">
-              Hold to Speak → Exclusive British or American Output
-            </h2>
-            <p className="mt-1 text-xs leading-relaxed text-slate-300">
-              Keeps <strong>Parakeet-TDT 0.6B v2 INT8</strong> +{" "}
-              <strong>Kyutai Pocket TTS INT8</strong> warm in CPU RAM (~1.5 GB, 0 VRAM). Daemon
-              exclusivity ensures your original mic and converted voice{" "}
-              <strong>never play simultaneously</strong> on the Virtual Cable.
-            </p>
-          </div>
-
-          <div className="flex flex-col items-end gap-2">
+      <WorkspaceHeader scene="accent" title="Live Phrase Accent"
+        status={handsFreeActive ? routeStatusLabel : engineWarm ? "Engine ready" : "Voice conversion"}
+        active={handsFreeActive || engineWarm}
+        description="Speak a phrase and hear it in a British or American voice.">
             {!modelStatus?.all_phase3_ready ? (
               <button
                 onClick={handleDownloadPack}
@@ -611,7 +596,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 ) : (
                   <>
                     <Download className="h-4 w-4" />
-                    Download missing models (~840 MB full pack)
+                    Download voice models (~840 MB)
                   </>
                 )}
               </button>
@@ -626,7 +611,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 }
                 className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${
                   engineWarm
-                    ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                    ? "unload"
                     : "bg-cyan-500 text-slate-950 hover:bg-cyan-400"
                 }`}
               >
@@ -638,15 +623,13 @@ export const LivePhraseView: React.FC<Props> = ({
                   <Flame className="h-4 w-4" />
                 )}
                 {warming
-                  ? "Loading Warm CPU Models..."
+                  ? "Loading models…"
                   : engineWarm
-                  ? "Warm Engine Ready (Click to Unload)"
-                  : "Warm Up Live Phrase Engine"}
+                  ? "Unload models"
+                  : "Warm up voice engine"}
               </button>
             )}
-          </div>
-        </div>
-      </div>
+      </WorkspaceHeader>
 
       {handsFreeUnconfirmed && (
         <div className="flex items-center gap-2 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-2.5 text-xs text-rose-100">
@@ -675,8 +658,8 @@ export const LivePhraseView: React.FC<Props> = ({
       {/* Main Hold-to-Speak Console + Voice Picker */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left: Push-to-Speak Console + Exclusive Routing + Measured Telemetry */}
-        <div className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#111622] p-5 lg:col-span-5">
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-800 bg-[#0b0f19] p-6 text-center">
+        <div className="space-y-4 rounded-2xl border border-slate-800/90 surface p-5 lg:col-span-5">
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-800 bg-inset p-6 text-center">
             {!engineRunning && isTauriRuntime() && modelStatus?.all_phase3_ready && (
               <button
                 onClick={() => void handlePrepareEngineAndRoute(destination).catch((e) => setErrorMsg(String(e)))}
@@ -703,7 +686,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 handsFreeActive ||
                 (isTauriRuntime() && !modelStatus?.all_phase3_ready)
               }
-              className={`flex h-28 w-28 cursor-pointer flex-col items-center justify-center rounded-full border-2 font-bold transition select-none touch-none disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`speak-button flex h-28 w-28 cursor-pointer flex-col items-center justify-center rounded-full border-2 font-bold transition select-none touch-none disabled:cursor-not-allowed disabled:opacity-40 ${
                 holding
                   ? "scale-105 border-rose-400 bg-rose-500/25 text-rose-100 shadow-[0_0_36px_rgba(244,63,94,0.45)]"
                   : converting
@@ -742,8 +725,8 @@ export const LivePhraseView: React.FC<Props> = ({
               </div>
             ) : (
               <p className="mt-3 text-[11px] text-slate-400">
-                Max {MAX_PHRASE_SECS}s per take. Pointer-captured &amp; blur-safe (cancels cleanly
-                if focus is lost).
+                Hold for up to {MAX_PHRASE_SECS} seconds. Release to convert.
+                Hands-free mode converts when you pause.
               </p>
             )}
 
@@ -790,15 +773,15 @@ export const LivePhraseView: React.FC<Props> = ({
                   ? "Stop Hands-Free Live Call Mode"
                   : "Stop Hands-Free Practice Mode"
                 : destination === "practice"
-                ? "Start Hands-Free Practice (Just Speak — Auto-Converts on Pause)"
-                : "Start Hands-Free Live Call (Just Speak — Auto-Converts to Virtual Mic)"}
+                ? "Start Hands-Free Practice"
+                : "Start Hands-Free Live Call"}
             </button>
           </div>
 
           {/* Unified Destination Selector: Practice (Speakers) vs Live Call (Virtual Mic) */}
-          <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3 text-xs">
+          <div className="rounded-xl border border-slate-800 bg-inset p-3 text-xs">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="font-semibold text-slate-200">Output Destination</span>
+              <span className="font-semibold text-slate-200">Output destination</span>
               <span
                 className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
                   switchingMode
@@ -822,7 +805,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 className={`flex cursor-pointer flex-col items-start rounded-xl border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
                   destination === "practice"
                     ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-100"
-                    : "border-slate-800 bg-[#111622] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                    : "border-slate-800 surface text-slate-400 hover:border-slate-700 hover:text-slate-200"
                 }`}
               >
                 <span className="flex items-center gap-1.5 font-semibold">
@@ -840,7 +823,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 className={`flex cursor-pointer flex-col items-start rounded-xl border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
                   destination === "live_call"
                     ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-100"
-                    : "border-slate-800 bg-[#111622] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                    : "border-slate-800 surface text-slate-400 hover:border-slate-700 hover:text-slate-200"
                 }`}
               >
                 <span className="flex items-center gap-1.5 font-semibold">
@@ -852,7 +835,7 @@ export const LivePhraseView: React.FC<Props> = ({
             </div>
 
             {handsFreeActive && (
-              <div className="mt-2 rounded-lg border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-[11px] text-slate-300">
+              <div className="mt-2 rounded-lg border border-slate-800 surface px-2.5 py-1.5 text-[11px] text-slate-300">
                 Active Hands-Free worker:{" "}
                 <strong className="text-slate-100">
                   {handsFreeSnapshot.route_to_virtual ? "Live Call (Virtual Mic)" : "Practice (Speakers)"}
@@ -866,7 +849,7 @@ export const LivePhraseView: React.FC<Props> = ({
 
             <div className="mt-2 text-[10px] text-slate-400">
               Virtual endpoint: <span className="font-mono text-slate-300">{activeCableName}</span>
-              {" • "}Muting the cable silences VB-Cable only (it cannot mute Realtek if Discord is still set to Windows Default Mic).
+              {" • "}Muting the cable won’t mute your laptop mic if Discord is using it.
             </div>
 
             {!hasExplicitVirtualCable && (
@@ -899,7 +882,7 @@ export const LivePhraseView: React.FC<Props> = ({
             )}
 
             {destination === "live_call" && hasExplicitVirtualCable && (
-              <div className="mt-2.5 rounded-xl border border-slate-800 bg-[#111622] p-2.5">
+              <div className="mt-2.5 rounded-xl border border-slate-800 surface p-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-[11px] font-semibold text-slate-200">
@@ -938,7 +921,7 @@ export const LivePhraseView: React.FC<Props> = ({
             )}
 
             {destination === "live_call" && (
-              <label className="mt-2.5 flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 text-[11px]">
+              <label className="mt-2.5 flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 surface px-3 py-2 text-[11px]">
                 <span className="flex items-center gap-2 text-slate-200">
                   <Volume2 className="h-3.5 w-3.5 text-cyan-400" />
                   Monitor Converted Voice on Headphones
@@ -1011,26 +994,26 @@ export const LivePhraseView: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Real Measured Post-Release Conversion Telemetry */}
-          <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+          {/* Real Measured Conversion timing Telemetry */}
+          <div className="rounded-xl border border-slate-800 bg-inset p-3">
             <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
               <span className="flex items-center gap-1 font-semibold text-slate-200">
-                <Clock className="h-3.5 w-3.5 text-cyan-400" /> Post-Release Conversion
+                <Clock className="h-3.5 w-3.5 text-cyan-400" /> Conversion timing
               </span>
               <span className="font-mono text-emerald-300">
                 {latest ? `${(latest.total_ms / 1000).toFixed(2)}s WAV→WAV` : "Waiting..."}
               </span>
             </div>
             <div className="grid grid-cols-3 gap-2 text-center font-mono text-[11px]">
-              <div className="rounded-lg bg-[#111622] p-2">
+              <div className="rounded-lg surface p-2">
                 <div className="text-[10px] text-slate-400">ASR</div>
                 <div className="text-cyan-300">{latest ? `${latest.asr_ms} ms` : "—"}</div>
               </div>
-              <div className="rounded-lg bg-[#111622] p-2">
+              <div className="rounded-lg surface p-2">
                 <div className="text-[10px] text-slate-400">TTS</div>
                 <div className="text-sky-300">{latest ? `${latest.tts_ms} ms` : "—"}</div>
               </div>
-              <div className="rounded-lg bg-[#111622] p-2">
+              <div className="rounded-lg surface p-2">
                 <div className="text-[10px] text-slate-400">AUDIO</div>
                 <div className="text-emerald-300">
                   {latest ? `${latest.audio_duration_sec.toFixed(1)}s` : "—"}
@@ -1042,13 +1025,13 @@ export const LivePhraseView: React.FC<Props> = ({
 
         {/* Right: Audited Commercial-Safe Voice Selector + Live History */}
         <div className="space-y-4 lg:col-span-7">
-          <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+          <div className="rounded-2xl border border-slate-800/90 surface p-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
+              <div className="section-title">
                 <Globe className="h-4 w-4 text-cyan-400" />
-                Target Accent &amp; Audited Voices
+                Accent &amp; voice
               </div>
-              <div className="flex rounded-xl border border-slate-800 bg-[#0b0f19] p-1 text-xs">
+              <div className="flex rounded-xl border border-slate-800 bg-inset p-1 text-xs">
                 <button
                   onClick={() => {
                     setAccentFilter("en-GB");
@@ -1060,7 +1043,7 @@ export const LivePhraseView: React.FC<Props> = ({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  British (en-GB)
+                  British
                 </button>
                 <button
                   onClick={() => {
@@ -1073,7 +1056,7 @@ export const LivePhraseView: React.FC<Props> = ({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  American (en-US)
+                  American
                 </button>
               </div>
             </div>
@@ -1088,11 +1071,11 @@ export const LivePhraseView: React.FC<Props> = ({
                     className={`cursor-pointer rounded-xl border p-3 text-left transition ${
                       active
                         ? "border-cyan-400/70 bg-cyan-500/15"
-                        : "border-slate-800 bg-[#0b0f19] hover:border-slate-700"
+                        : "border-slate-800 bg-inset hover:border-slate-700"
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-slate-100">{v.label}</span>
+                      <span className="voice-name text-xs font-semibold text-slate-100">{v.label}</span>
                       <span
                         className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
                           v.license === "CC0"
@@ -1114,15 +1097,14 @@ export const LivePhraseView: React.FC<Props> = ({
             <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-[11px] text-emerald-200">
               <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
               <span>
-                100% Commercial-Safe Allowlist (CC0 &amp; CC-BY-4.0 only — non-commercial CC-BY-NC
-                voices and arbitrary third-party cloning encoders are physically absent).
+                Voices use CC0 or CC BY 4.0. Credit the creator for CC BY voices.
               </span>
             </div>
           </div>
 
           {/* Hands-Free Streaming Clause Log (Gate 2) */}
           {handsFreeClauses.length > 0 && (
-            <div className="rounded-2xl border border-emerald-500/25 bg-[#111622] p-4">
+            <div className="rounded-2xl border border-emerald-500/25 surface p-4">
               <div className="mb-2.5 flex items-center justify-between gap-2">
                 <div>
                   <span className="text-sm font-semibold text-emerald-200">
@@ -1142,7 +1124,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 {handsFreeClauses.slice(0, 6).map((c) => (
                   <div
                     key={`${c.clause_id}-${c.tts_total_ms}`}
-                    className="rounded-xl border border-slate-800 bg-[#0b0f19] px-3 py-2 text-xs"
+                    className="rounded-xl border border-slate-800 bg-inset px-3 py-2 text-xs"
                   >
                     <div className="font-medium text-slate-100">{c.transcript}</div>
                     <div className="mt-0.5 font-mono text-[10px] text-slate-400">
@@ -1169,12 +1151,12 @@ export const LivePhraseView: React.FC<Props> = ({
           )}
 
           {/* Recent Converted Phrases */}
-          <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+          <div className="rounded-2xl border border-slate-800/90 surface p-4">
             <div className="mb-2.5 text-sm font-semibold text-slate-200">
-              Recent Live Phrases
+              Recent phrases
             </div>
             {history.length === 0 ? (
-              <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-4 text-center text-xs text-slate-500">
+              <div className="rounded-xl border border-slate-800 bg-inset p-4 text-center text-xs text-slate-500">
                 Hold the microphone button to convert your first live British/American phrase.
               </div>
             ) : (
@@ -1182,7 +1164,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 {history.map((h, i) => (
                   <div
                     key={i}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#0b0f19] px-3.5 py-2.5 text-xs"
+                    className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-inset px-3.5 py-2.5 text-xs"
                   >
                     <div className="min-w-0">
                       <div className="truncate font-medium text-slate-100">{h.transcript}</div>

@@ -1,4 +1,6 @@
+import { WorkspaceHeader } from "./WorkspaceHeader";
 import React from "react";
+import { AudioLines, Headset, Podcast, Waves } from "lucide-react";
 import {
   Activity,
   AlertTriangle,
@@ -46,10 +48,10 @@ interface Props {
 }
 
 const PRESET_META: { id: DspPreset; label: string; desc: string }[] = [
-  { id: "studio_broadcast", label: "Studio Broadcast", desc: "RNNoise + Warm EQ + Vocal Comp" },
-  { id: "clean_call", label: "Clean Call", desc: "Crisp Discord / Zoom clarity" },
-  { id: "podcast_warm", label: "Podcast Warm", desc: "Deep low-end & silky leveling" },
-  { id: "raw_bypass", label: "Raw Bypass", desc: "Unprocessed dry mic signal" },
+  { id: "studio_broadcast", label: "Studio", desc: "Balanced" },
+  { id: "clean_call", label: "Clean call", desc: "Crisp" },
+  { id: "podcast_warm", label: "Podcast", desc: "Warm" },
+  { id: "raw_bypass", label: "Bypass", desc: "Original" },
 ];
 
 export const LiveMicView: React.FC<Props> = ({
@@ -81,29 +83,22 @@ export const LiveMicView: React.FC<Props> = ({
 
   return (
     <div className="space-y-5">
-      {/* Top Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
-        <div className="flex items-center gap-3">
+      <WorkspaceHeader scene="mic" title="Broadcast Mic"
+        status={isRunning ? "Mic live" : telemetry.status === "recovering_hot_plug" ? "Reconnecting" : "Mic off"}
+        active={isRunning}
+        description="Clean up your voice for calls, streams and recordings.">
           <button
             onClick={onStartStop}
-            className={`inline-flex cursor-pointer items-center gap-2.5 rounded-xl px-5 py-2.5 text-sm font-semibold transition ${
-              isRunning
-                ? "bg-rose-500/15 text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/25"
-                : "bg-cyan-500 text-slate-950 shadow-[0_0_24px_rgba(6,182,212,0.35)] hover:bg-cyan-400"
-            }`}
+            data-live={isRunning}
           >
             <Power className="h-4 w-4" />
-            {isRunning ? "Stop Live Mic Engine" : "Start Live Mic Engine"}
+            {isRunning ? "Stop microphone" : "Start microphone"}
           </button>
 
           <button
             onClick={onToggleRecording}
             disabled={!isRunning}
-            className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-              telemetry.is_recording
-                ? "bg-rose-600 text-white hover:bg-rose-500"
-                : "border border-slate-700 bg-slate-800/70 text-slate-200 hover:border-slate-600 hover:bg-slate-800"
-            }`}
+            data-recording={telemetry.is_recording}
           >
             {telemetry.is_recording ? (
               <>
@@ -113,7 +108,7 @@ export const LiveMicView: React.FC<Props> = ({
             ) : (
               <>
                 <Circle className="h-3.5 w-3.5 fill-rose-500 text-rose-500" />
-                Record Clean WAV
+                Record WAV
               </>
             )}
           </button>
@@ -121,15 +116,14 @@ export const LiveMicView: React.FC<Props> = ({
           <button
             onClick={onRunMicTest}
             disabled={!isRunning || isTestBusy}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-4 py-2.5 text-sm font-medium text-cyan-200 transition hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-            title="Records 5s of processed audio and plays it back — eliminates Delayed Auditory Feedback (DAF) speech stuttering"
+            title="Record five seconds of processed audio and play it back"
           >
             <Headphones className="h-4 w-4" />
             {telemetry.mic_test_phase === "recording"
               ? `Listening... ${Math.round(telemetry.mic_test_progress * 100)}%`
               : telemetry.mic_test_phase === "playing_back"
               ? `Playing Back... ${Math.round(telemetry.mic_test_progress * 100)}%`
-              : "5s Safe Mic Test"}
+              : "Test mic · 5s"}
           </button>
 
           {telemetry.mic_test_phase === "ready" && (
@@ -140,49 +134,7 @@ export const LiveMicView: React.FC<Props> = ({
               <Play className="h-3.5 w-3.5" /> Replay
             </button>
           )}
-        </div>
-
-        {/* Live Telemetry Chips */}
-        <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-          <span
-            className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-300"
-            title="Estimated local DSP + WASAPI buffer budget (not an acoustic loopback measurement)"
-          >
-            Est. Local:{" "}
-            <strong className="text-cyan-300">
-              {isRunning ? `${telemetry.estimated_local_latency_ms.toFixed(1)} ms` : "—"}
-            </strong>
-          </span>
-          <span className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-300">
-            Cable:{" "}
-            <strong
-              className={
-                telemetry.output_mode === "converted"
-                  ? "text-emerald-300"
-                  : telemetry.output_mode === "enhanced"
-                  ? "text-cyan-300"
-                  : "text-slate-400"
-              }
-            >
-              {telemetry.output_mode.toUpperCase()}
-            </strong>
-          </span>
-          <span className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-300">
-            ASRC:{" "}
-            <strong className="text-emerald-300">
-              {telemetry.output_mode === "enhanced" && isRunning
-                ? `${telemetry.asrc_ppm_offset >= 0 ? "+" : ""}${telemetry.asrc_ppm_offset.toFixed(1)} ppm`
-                : "BYPASS"}
-            </strong>
-          </span>
-          <span className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-300">
-            VRAM: <strong className="text-emerald-400">0 MB</strong>
-          </span>
-          <span className="rounded-lg border border-slate-800 bg-[#0b0f19] px-2.5 py-1.5 text-slate-400">
-            Xruns: <strong className="text-slate-200">{telemetry.xrun_count}</strong>
-          </span>
-        </div>
-      </div>
+      </WorkspaceHeader>
 
       {telemetry.last_recording_path && !telemetry.is_recording && (
         <div className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
@@ -220,11 +172,11 @@ export const LiveMicView: React.FC<Props> = ({
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left: Audio Devices + Diagnostics */}
         <div className="space-y-4 lg:col-span-5">
-          <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+          <div className="rounded-2xl border border-slate-800/90 surface p-4">
             <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
+              <div className="section-title">
                 <Mic className="h-4 w-4 text-cyan-400" />
-                Audio I/O & Virtual Mic Routing
+                Audio routing
               </div>
               <button
                 onClick={onRefreshDevices}
@@ -236,15 +188,15 @@ export const LiveMicView: React.FC<Props> = ({
 
             <div className="space-y-3">
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-400">
-                  Input Microphone (WASAPI Native MixFormat)
+                <label htmlFor="capture-device" className="mb-1 block text-xs font-medium text-slate-400">
+                  Input microphone
                 </label>
                 <select
-                  value={selectedInputId}
+                  id="capture-device" value={selectedInputId}
                   onChange={(e) => onSelectInput(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700/80 bg-[#0b0f19] px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-700/80 bg-inset px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
                 >
-                  <option value="">System Default Microphone</option>
+                  <option value="">System default microphone</option>
                   {devices.inputs.map((dev) => (
                     <option key={dev.id} value={dev.id}>
                       {dev.name} ({dev.sample_rate / 1000} kHz{dev.is_bluetooth_hfp ? " • BT HFP!" : ""})
@@ -253,18 +205,18 @@ export const LiveMicView: React.FC<Props> = ({
                 </select>
               </div>
 
-              <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#0b0f19] px-3 py-2.5">
+              <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-inset px-3 py-2.5">
                 <div>
                   <div className="text-xs font-medium text-slate-200">
-                    Route to Virtual Microphone (Discord / Zoom)
+                    Virtual microphone
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    Uses Closed-Loop Cubic Poly ASRC to prevent dual-clock drift
+                    Send your cleaned voice to Discord or Zoom.
                   </div>
                 </div>
                 <input
                   type="checkbox"
-                  checked={virtualRouting}
+                  aria-label="Virtual microphone" checked={virtualRouting}
                   onChange={(e) => onToggleVirtualRouting(e.target.checked)}
                   className="h-4 w-4 cursor-pointer accent-cyan-500"
                 />
@@ -278,7 +230,7 @@ export const LiveMicView: React.FC<Props> = ({
                   <select
                     value={selectedOutputId}
                     onChange={(e) => onSelectOutput(e.target.value)}
-                    className="w-full rounded-xl border border-slate-700/80 bg-[#0b0f19] px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                    className="w-full rounded-xl border border-slate-700/80 bg-inset px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
                   >
                     <option value="">-- Select Explicit Virtual Cable (No Speaker Fallback) --</option>
                     {devices.outputs.filter((dev) => dev.is_virtual_cable).map((dev) => (
@@ -294,10 +246,10 @@ export const LiveMicView: React.FC<Props> = ({
           </div>
 
           {/* Diagnostics Panel */}
-          <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
-            <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-200">
+          <div className="rounded-2xl border border-slate-800/90 surface p-4">
+            <div className="mb-3 section-title">
               <ShieldCheck className="h-4 w-4 text-emerald-400" />
-              Audio Chain Diagnostics
+              Device status
             </div>
             <div className="space-y-2.5">
               {diagnostics?.items.map((item, idx) => (
@@ -343,7 +295,7 @@ export const LiveMicView: React.FC<Props> = ({
               ))}
               {!diagnostics && (
                 <div className="text-xs text-slate-500">
-                  Start AccentFlow desktop app to inspect WASAPI devices.
+                  Open the desktop app to check connected devices.
                 </div>
               )}
             </div>
@@ -352,31 +304,34 @@ export const LiveMicView: React.FC<Props> = ({
 
         {/* Right: Broadcast DSP Rack */}
         <div className="space-y-4 lg:col-span-7">
-          <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+          <div className="rounded-2xl border border-slate-800/90 surface p-4">
             <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
+              <div className="section-title">
                 <Sliders className="h-4 w-4 text-cyan-400" />
-                Pure-Rust Broadcast DSP Chain (0 MB VRAM)
+                Voice processing
               </div>
               <span className="rounded-full bg-cyan-500/10 px-2.5 py-0.5 text-[11px] font-medium text-cyan-300">
-                Zero-Allocation RT
+                Real time
               </span>
             </div>
 
             {/* Presets */}
             <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {PRESET_META.map((p) => {
+              {PRESET_META.map((p, index) => {
+                const Icon = [AudioLines, Headset, Podcast, Waves][index];
                 const active = dspConfig.preset === p.id;
                 return (
                   <button
                     key={p.id}
+                    aria-pressed={active}
                     onClick={() => onUpdateDsp(PRESET_CONFIGS[p.id])}
                     className={`cursor-pointer rounded-xl border p-2.5 text-left transition ${
                       active
                         ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-100"
-                        : "border-slate-800 bg-[#0b0f19] text-slate-300 hover:border-slate-700"
+                        : "border-slate-800 bg-inset text-slate-300 hover:border-slate-700"
                     }`}
                   >
+                    <Icon size={18} className="mb-2" />
                     <div className="text-xs font-semibold">{p.label}</div>
                     <div className="mt-0.5 text-[10px] text-slate-400">{p.desc}</div>
                   </button>
@@ -386,14 +341,14 @@ export const LiveMicView: React.FC<Props> = ({
 
             {/* Toggle Modules */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+              <div className="rounded-xl border border-slate-800 bg-inset p-3">
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-xs font-semibold text-slate-200">
-                      RNNoise AI Denoiser
+                      Noise reduction
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      Kills fan, AC & keyboard noise (15–20 ms)
+                      Fan and keyboard noise
                     </div>
                   </div>
                   <input
@@ -405,14 +360,14 @@ export const LiveMicView: React.FC<Props> = ({
                 </div>
               </div>
 
-              <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+              <div className="rounded-xl border border-slate-800 bg-inset p-3">
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-xs font-semibold text-slate-200">
-                      High-Pass Rumble Filter ({dspConfig.highpass_hz} Hz)
+                      Low cut ({dspConfig.highpass_hz} Hz)
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      Removes desk thumps & plosives (0 ms)
+                      Rumble and plosives
                     </div>
                   </div>
                   <input
@@ -424,7 +379,7 @@ export const LiveMicView: React.FC<Props> = ({
                 </div>
               </div>
 
-              <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+              <div className="rounded-xl border border-slate-800 bg-inset p-3">
                 <div className="mb-2 flex items-center justify-between">
                   <div className="text-xs font-semibold text-slate-200">
                     Noise Gate ({dspConfig.gate_threshold_db.toFixed(0)} dB)
@@ -448,7 +403,7 @@ export const LiveMicView: React.FC<Props> = ({
                 />
               </div>
 
-              <div className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+              <div className="rounded-xl border border-slate-800 bg-inset p-3">
                 <div className="mb-2 flex items-center justify-between">
                   <div className="text-xs font-semibold text-slate-200">
                     Input Trim ({dspConfig.input_gain_db >= 0 ? "+" : ""}
@@ -469,11 +424,11 @@ export const LiveMicView: React.FC<Props> = ({
             </div>
 
             {/* 3-Band Broadcast EQ */}
-            <div className="mt-3 rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+            <div className="mt-3 rounded-xl border border-slate-800 bg-inset p-3">
               <div className="mb-2.5 flex items-center justify-between">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
                   <Activity className="h-3.5 w-3.5 text-cyan-400" />
-                  3-Band Studio Broadcast EQ (0 ms)
+                  3-Band Studio EQ (0 ms)
                 </div>
                 <input
                   type="checkbox"
@@ -544,7 +499,7 @@ export const LiveMicView: React.FC<Props> = ({
             </div>
 
             {/* Vocal Compressor */}
-            <div className="mt-3 rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+            <div className="mt-3 rounded-xl border border-slate-800 bg-inset p-3">
               <div className="mb-2.5 flex items-center justify-between">
                 <div className="text-xs font-semibold text-slate-200">
                   Soft-Knee Vocal Compressor + Brickwall Limiter (-1.0 dBFS)

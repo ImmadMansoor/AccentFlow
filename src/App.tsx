@@ -1,14 +1,14 @@
 import { DownloadStatus, useModelDownloads } from "./useModelDownloads";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Cpu,
+  AudioLines,
   Film,
   Mic,
   Minimize2,
   PowerOff,
   Radio,
   Square,
-  Waves,
+
 } from "lucide-react";
 import { daemonApi, isTauriRuntime } from "./api";
 import { LiveMicView } from "./components/LiveMicView";
@@ -77,6 +77,7 @@ const EMPTY_HANDSFREE_SNAPSHOT: HandsFreeSessionSnapshot = {
 
 export const App: React.FC = () => {
   const downloads = useModelDownloads();
+  const workspace = useRef<HTMLElement>(null);
   const [tab, setTab] = useState<ActiveTab>("live_mic");
   const [daemonConnected, setDaemonConnected] = useState(false);
   const [daemonPid, setDaemonPid] = useState<number | null>(null);
@@ -336,64 +337,29 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="flex min-h-screen bg-[#0b0e14] text-slate-100">
-      {/* Left Navigation Sidebar */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-slate-800/90 bg-[#0d111a] p-4">
-        <div className="mb-6 flex items-center gap-3 px-1">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-sky-600 text-slate-950 shadow-[0_0_20px_rgba(6,182,212,0.3)]">
-            <Waves className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-base font-bold tracking-tight text-white">AccentFlow</h1>
-            <p className="text-[11px] text-slate-400">v0.1 • MIT / Apache-2.0</p>
-          </div>
+    <div className="workbench">
+      <aside className="sidebar">
+        <div className="wordmark">
+          <AudioLines strokeWidth={2.7} aria-hidden="true" />
+          <h1>AccentFlow</h1>
         </div>
-
-        <nav className="flex-1 space-y-1.5">
-          <button
-            onClick={() => setTab("live_mic")}
-            className={`flex w-full cursor-pointer items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
-              tab === "live_mic"
-                ? "bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-500/40"
-                : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
-            }`}
-          >
-            <Mic className="h-4 w-4" />
-            <div>
-              <div>Broadcast Mic</div>
-              <div className="text-[10px] text-slate-400">Real-Time • 0 VRAM</div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setTab("live_phrase")}
-            className={`flex w-full cursor-pointer items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
-              tab === "live_phrase"
-                ? "bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-500/40"
-                : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
-            }`}
-          >
-            <Radio className="h-4 w-4" />
-            <div>
-              <div>Live Phrase Accent</div>
-              <div className="text-[10px] text-slate-400">Consistent 1–2s • US / UK</div>
-            </div>
-          </button>
-
-          <button
-            onClick={() => setTab("studio")}
-            className={`flex w-full cursor-pointer items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
-              tab === "studio"
-                ? "bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-500/40"
-                : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
-            }`}
-          >
-            <Film className="h-4 w-4" />
-            <div>
-              <div>Studio Dubbing</div>
-              <div className="text-[10px] text-slate-400">Fast vs. Quality • Video/Audio</div>
-            </div>
-          </button>
+        <nav aria-label="Workspace">
+          <p className="rail-label">Workspace</p>
+          {([
+            ["live_mic", Mic, "Broadcast Mic"],
+            ["live_phrase", Radio, "Live Phrase Accent"],
+            ["studio", Film, "Studio Dubbing"],
+          ] as const).map(([id, Icon, name]) => (
+            <button key={id} className="rail-link"
+              aria-current={tab === id ? "page" : undefined}
+              onClick={() => {
+                if (tab !== id) workspace.current?.scrollTo(0, 0);
+                setTab(id);
+              }}>
+              <Icon size={18} aria-hidden="true" />
+              <span>{name}</span>
+            </button>
+          ))}
           <DownloadStatus job={downloads} />
 
           {/* Persistent Cross-Tab Hands-Free Active Control */}
@@ -449,38 +415,20 @@ export const App: React.FC = () => {
           )}
         </nav>
 
-        {/* Two-Process Split Daemon Status + Zero-VRAM Tray Action */}
-        <div className="space-y-2 border-t border-slate-800/90 pt-4">
-          <div className="rounded-xl border border-slate-800 bg-[#090c12] p-3 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1.5 font-medium text-slate-300">
-                <Cpu className="h-3.5 w-3.5 text-cyan-400" />
-                audio-daemon
-              </span>
-              <span
-                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                  daemonConnected
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-slate-800 text-slate-400"
-                }`}
-              >
-                {daemonConnected ? `PID ${daemonPid ?? ""}` : isTauriRuntime() ? "Offline" : "Web Preview"}
-              </span>
-            </div>
-            <p className="mt-1.5 text-[10px] leading-relaxed text-slate-400">
-              Pure-Rust daemon runs independently at 15–30 MB RAM & 0 MB GPU VRAM.
-            </p>
+        <footer className="rail-footer">
+          <div className="engine-health" title={daemonPid ? `Audio service PID ${daemonPid}` : undefined}>
+            <i data-online={daemonConnected} />
+            {daemonConnected ? "Audio service online" : isTauriRuntime() ? "Audio service offline" : "Web preview"}
           </div>
-
           {isTauriRuntime() && (
             <div className="grid grid-cols-2 gap-2">
               <button
                 onClick={() => daemonApi.minimizeToZeroVramTray()}
                 className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/20"
-                title="Exits WebView2 UI process (reclaiming 100% VRAM) while audio-daemon keeps running in system tray"
+                title="Close the window and keep the audio service running in the system tray"
               >
                 <Minimize2 className="h-3.5 w-3.5" />
-                0-VRAM Tray
+                Tray
               </button>
               <button
                 onClick={() => daemonApi.quitAll()}
@@ -491,31 +439,12 @@ export const App: React.FC = () => {
               </button>
             </div>
           )}
-        </div>
+        </footer>
       </aside>
 
-      {/* Main Content Workspace */}
-      <main className="flex-1 overflow-y-auto p-6">
-        <div className="mx-auto max-w-6xl">
-          <header className="mb-5 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-xl font-bold text-white">
-                {tab === "live_mic" && "Live Broadcast Mic Cleaner"}
-                {tab === "live_phrase" && "Live Phrase Accent Mode (1–2s)"}
-                {tab === "studio" && "Studio Accent & Dubbing Workbench"}
-              </h2>
-              <p className="text-xs text-slate-400">
-                {tab === "live_mic" &&
-                  "Zero-VRAM pure-Rust RNNoise + EQ/Gate/Compressor + Closed-Loop ASRC Virtual Mic routing"}
-                {tab === "live_phrase" &&
-                  "Speak a phrase → consistent 1–2s Indian-to-British/American conversion on CPU"}
-                {tab === "studio" &&
-                  "Offline Fast vs. Quality accent dubbing for tutorials, courses, demos & voiceovers"}
-              </p>
-            </div>
-          </header>
-
-          <div className={tab === "live_mic" ? "" : "hidden"}>
+      <main ref={workspace} className="workspace">
+        <div className="workspace-inner">
+          <div className={tab === "live_mic" ? "workspace-view" : "hidden"}>
             <LiveMicView
               devices={devices}
               diagnostics={diagnostics}
@@ -537,7 +466,7 @@ export const App: React.FC = () => {
             />
           </div>
 
-          <div className={tab === "live_phrase" ? "" : "hidden"}>
+          <div className={tab === "live_phrase" ? "workspace-view" : "hidden"}>
             <LivePhraseView
               isActiveTab={tab === "live_phrase"}
               downloads={downloads}
@@ -555,7 +484,7 @@ export const App: React.FC = () => {
             />
           </div>
 
-          <div className={tab === "studio" ? "" : "hidden"}>
+          <div className={tab === "studio" ? "workspace-view" : "hidden"}>
             <StudioWorkbenchView
               downloads={downloads}
               lastRecordingPath={telemetry.last_recording_path}

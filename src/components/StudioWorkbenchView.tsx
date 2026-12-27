@@ -1,3 +1,4 @@
+import { WorkspaceHeader } from "./WorkspaceHeader";
 import type { ModelDownloads } from "../useModelDownloads";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -254,7 +255,12 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
 
   return (
     <div className="space-y-5">
-      {/* Fast vs Quality Mode Switcher */}
+      <WorkspaceHeader scene="studio" title="Studio Dubbing" status="Offline studio"
+        description="Import a recording, edit the transcript and export a new voice track.">
+        <button onClick={handlePickMedia} className="bg-cyan-500 text-slate-950">
+          <FolderOpen size={17} /> Import audio or video
+        </button>
+      </WorkspaceHeader>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <button
           onClick={() => {
@@ -264,21 +270,20 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
           className={`cursor-pointer rounded-2xl border p-4 text-left transition ${
             qualityMode === "fast"
               ? "border-cyan-400/70 bg-cyan-500/12 shadow-[0_0_24px_rgba(6,182,212,0.12)]"
-              : "border-slate-800 bg-[#111622] hover:border-slate-700"
+              : "border-slate-800 surface hover:border-slate-700"
           }`}
         >
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
+            <div className="section-title">
               <Zap className="h-4 w-4 text-cyan-400" />
-              Fast Mode (Voiceover & Screencasts)
+              Fast
             </div>
             <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[11px] text-emerald-300">
-              1.2–1.6 GB RAM • 0 VRAM
+              1.2–1.6 GB RAM
             </span>
           </div>
           <p className="mt-1.5 text-xs text-slate-400">
-            Silero VAD (≤20 s) → Parakeet-TDT 0.6B v2 INT8 → Interactive Transcript Review → Kyutai
-            Pocket TTS INT8. Strict sequential <code>drop()</code> lifecycle.
+            For spoken tutorials, screen recordings and voiceovers.
           </p>
         </button>
 
@@ -290,21 +295,20 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
           className={`cursor-pointer rounded-2xl border p-4 text-left transition ${
             qualityMode === "quality"
               ? "border-indigo-400/70 bg-indigo-500/12 shadow-[0_0_24px_rgba(129,140,248,0.14)]"
-              : "border-slate-800 bg-[#111622] hover:border-slate-700"
+              : "border-slate-800 surface hover:border-slate-700"
           }`}
         >
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
+            <div className="section-title">
               <Sparkles className="h-4 w-4 text-indigo-400" />
-              Studio Quality Mode (Video & Music Preservation)
+              Studio quality
             </div>
             <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 font-mono text-[11px] text-indigo-300">
-              3.5–5.0 GB RAM • 8 GB+ PC
+              3.5–5 GB RAM
             </span>
           </div>
           <p className="mt-1.5 text-xs text-slate-400">
-            Adds opt-in <strong>HTDemucs v4 Vocal Separation</strong> (Phase 4) to preserve
-            background music & SFX + 3-stage isochronous timeline alignment.
+            Separate speech to keep background music and sound effects.
           </p>
         </button>
       </div>
@@ -327,11 +331,11 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left: File Input + Run Transcription */}
         <div className="space-y-4 lg:col-span-7">
-          <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-5">
+          <div className="rounded-2xl border border-slate-800/90 surface p-5">
             <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+              <div className="section-title">
                 <FileAudio className="h-4 w-4 text-cyan-400" />
-                Step 1: Select Audio or Screen Recording
+                Source recording
               </div>
               <span className="font-mono text-[11px] text-slate-400">
                 WAV • MP3 • FLAC • MP4 • MKV
@@ -344,7 +348,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                 className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-700 bg-slate-800/90 px-4 py-2.5 text-xs font-semibold text-slate-100 transition hover:border-cyan-500/50 hover:bg-slate-800"
               >
                 <FolderOpen className="h-4 w-4 text-cyan-400" />
-                Browse Audio / Video File
+                Browse files
               </button>
 
               {lastRecordingPath && (
@@ -353,7 +357,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                   className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20"
                 >
                   <FileAudio className="h-3.5 w-3.5" />
-                  Use Latest Clean Mic Take
+                  Use last recording
                 </button>
               )}
             </div>
@@ -361,10 +365,10 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
             <div className="mt-3">
               <input
                 type="text"
-                placeholder="Or paste full local path (e.g. G:\Free subscription\AccentFlow\recordings\take.wav)"
+                placeholder="Or paste a local file path"
                 value={selectedMediaPath}
                 onChange={(e) => setSelectedMediaPath(e.target.value)}
-                className="w-full rounded-xl border border-slate-700/80 bg-[#0b0f19] px-3 py-2 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-700/80 bg-inset px-3 py-2 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
               />
             </div>
 
@@ -388,21 +392,21 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                 ) : (
                   <>
                     <Wand2 className="h-4 w-4" />
-                    Transcribe & Align Words (Parakeet-TDT INT8)
+                    Transcribe recording
                   </>
                 )}
               </button>
 
               {transcript && (
                 <div className="flex items-center gap-2 font-mono text-[11px] text-slate-300">
-                  <span className="rounded-lg bg-[#0b0f19] px-2.5 py-1">
+                  <span className="rounded-lg bg-inset px-2.5 py-1">
                     {transcript.duration_sec.toFixed(1)}s audio
                   </span>
-                  <span className="rounded-lg bg-[#0b0f19] px-2.5 py-1 text-emerald-300">
+                  <span className="rounded-lg bg-inset px-2.5 py-1 text-emerald-300">
                     {transcript.processing_time_sec.toFixed(1)}s (
                     {transcript.rtf > 0 ? (1 / transcript.rtf).toFixed(1) : "—"}× RT)
                   </span>
-                  <span className="rounded-lg bg-[#0b0f19] px-2.5 py-1 text-cyan-300">
+                  <span className="rounded-lg bg-inset px-2.5 py-1 text-cyan-300">
                     {transcript.vad_chunk_count} VAD chunks
                   </span>
                 </div>
@@ -410,7 +414,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
             </div>
 
             {txProgress && (transcribing || txProgress.stage === "done") && (
-              <div className="mt-3 rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+              <div className="mt-3 rounded-xl border border-slate-800 bg-inset p-3">
                 <div className="mb-1.5 flex items-center justify-between text-[11px]">
                   <span className="text-slate-300">{txProgress.detail}</span>
                   <span className="font-mono text-cyan-300">
@@ -429,7 +433,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
 
           {/* Pipeline Toggles (Phase 4 Opt-In Add-Ons) */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="rounded-xl border border-slate-800 bg-[#111622] p-3.5">
+            <div className="rounded-xl border border-slate-800 surface p-3.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
                   <Music2 className="h-4 w-4 text-indigo-400" />
@@ -460,7 +464,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
               )}
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-[#111622] p-3.5">
+            <div className="rounded-xl border border-slate-800 surface p-3.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
                   <Cpu className="h-4 w-4 text-cyan-400" />
@@ -493,11 +497,11 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
 
         {/* Right: 1-Click Model Pack Manager + Technical Glossary */}
         <div className="space-y-4 lg:col-span-5">
-          <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+          <div className="rounded-2xl border border-slate-800/90 surface p-4">
             <div className="mb-2.5 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
+              <div className="section-title">
                 <Download className="h-4 w-4 text-cyan-400" />
-                Core Studio ONNX Pack
+                Voice models
               </div>
               <span
                 className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
@@ -507,7 +511,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                 }`}
               >
                 {modelStatus?.all_phase3_ready
-                  ? `All Ready (${modelStatus.total_installed_mb.toFixed(0)} MB)`
+                  ? `Ready (${modelStatus.total_installed_mb.toFixed(0)} MiB)`
                   : "Download Required"}
               </span>
             </div>
@@ -543,7 +547,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
               ).map((asset) => (
                 <div
                   key={asset.id}
-                  className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#0b0f19] px-3 py-2"
+                  className="flex items-center justify-between rounded-xl border border-slate-800 bg-inset px-3 py-2"
                 >
                   <div className="min-w-0">
                     <div className="truncate font-medium text-slate-200">{asset.label}</div>
@@ -582,7 +586,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
             )}
 
             {downloading && dlProgress && (
-              <div className="mt-2.5 rounded-xl border border-slate-800 bg-[#0b0f19] p-2.5">
+              <div className="mt-2.5 rounded-xl border border-slate-800 bg-inset p-2.5">
                 <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-slate-300">
                   <span className="truncate">
                     {dlProgress.total_steps && dlProgress.total_steps > 1 && dlProgress.step_index
@@ -619,11 +623,11 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
           </div>
 
           {/* Glossary */}
-          <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+          <div className="rounded-2xl border border-slate-800/90 surface p-4">
             <div className="mb-2 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
+              <div className="section-title">
                 <BookOpen className="h-4 w-4 text-cyan-400" />
-                Spoken Pronunciation Glossary
+                Pronunciation glossary
               </div>
               {segments.length > 0 && (
                 <button
@@ -635,15 +639,13 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
               )}
             </div>
             <p className="mb-2 text-[10px] leading-relaxed text-slate-400">
-              Applied only during TTS synthesis via Rust single-pass normalization. Keeps your
-              captions &amp; <code>.SRT</code> spelling (e.g. <code>C++</code>, <code>C#</code>,{" "}
-              <code>.NET</code>) untouched.
+              Set how words sound without changing your captions.
             </p>
             <textarea
               rows={4}
               value={glossaryText}
               onChange={(e) => setGlossaryText(e.target.value)}
-              className="w-full rounded-xl border border-slate-700/80 bg-[#0b0f19] p-2.5 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+              className="w-full rounded-xl border border-slate-700/80 bg-inset p-2.5 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
             />
           </div>
         </div>
@@ -651,10 +653,10 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
 
       {/* Step 2: Interactive Segment & Word-Level Transcript Editor */}
       {segments.length > 0 && (
-        <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-5">
+        <div className="rounded-2xl border border-slate-800/90 surface p-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
+              <div className="section-title">
                 <FileText className="h-4 w-4 text-cyan-400" />
                 Step 2: Interactive Transcript Review ({segments.length} Segments)
               </div>
@@ -695,7 +697,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
               return (
               <div
                 key={seg.id}
-                className="rounded-xl border border-slate-800 bg-[#0b0f19] p-3.5"
+                className="rounded-xl border border-slate-800 bg-inset p-3.5"
               >
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                   <div className="flex items-center gap-2 font-mono text-slate-400">
@@ -737,7 +739,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                   rows={2}
                   value={seg.text}
                   onChange={(e) => handleEditSegment(seg.id, e.target.value)}
-                  className="w-full rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
+                  className="w-full rounded-lg border border-slate-800 surface px-3 py-2 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
                 />
 
                 {/* Read-Only Rust Spoken Pronunciation Preview */}
@@ -775,10 +777,10 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
 
       {/* Step 3: British / American Voice Synthesis & Studio Export */}
       {segments.length > 0 && (
-        <div className="rounded-2xl border border-cyan-500/30 bg-[#111622] p-5">
+        <div className="rounded-2xl border border-cyan-500/30 surface p-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
+              <div className="section-title">
                 <Globe className="h-4 w-4 text-cyan-400" />
                 Step 3: Synthesize in British or American English &amp; Export
               </div>
@@ -788,7 +790,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
               </p>
             </div>
 
-            <div className="flex rounded-xl border border-slate-800 bg-[#0b0f19] p-1 text-xs">
+            <div className="flex rounded-xl border border-slate-800 bg-inset p-1 text-xs">
               <button
                 onClick={() => {
                   setAccentFilter("en-GB");
@@ -828,7 +830,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                   className={`cursor-pointer rounded-xl border p-3 text-left transition ${
                     active
                       ? "border-cyan-400/70 bg-cyan-500/15"
-                      : "border-slate-800 bg-[#0b0f19] hover:border-slate-700"
+                      : "border-slate-800 bg-inset hover:border-slate-700"
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -868,7 +870,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                   className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
                     exportFormat === fmt.id
                       ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-200"
-                      : "border-slate-800 bg-[#0b0f19] text-slate-400 hover:text-slate-200"
+                      : "border-slate-800 bg-inset text-slate-400 hover:text-slate-200"
                   }`}
                 >
                   {fmt.label}
@@ -882,7 +884,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                 <select
                   value={videoOverrunPolicy}
                   onChange={(e) => setVideoOverrunPolicy(e.target.value as VideoOverrunPolicy)}
-                  className="rounded-lg border border-slate-700 bg-[#0b0f19] px-2.5 py-1.5 text-[11px] text-slate-200 focus:border-cyan-500 focus:outline-none"
+                  className="rounded-lg border border-slate-700 bg-inset px-2.5 py-1.5 text-[11px] text-slate-200 focus:border-cyan-500 focus:outline-none"
                 >
                   <option value="reject">Reject Overrun (Never Truncate Speech)</option>
                   <option value="extend_freeze_frame">Freeze-Extend Final Video Frame</option>
@@ -923,7 +925,7 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
           </div>
 
           {dubProgress && (dubbing || dubProgress.stage === "done") && (
-            <div className="mt-3 rounded-xl border border-slate-800 bg-[#0b0f19] p-3">
+            <div className="mt-3 rounded-xl border border-slate-800 bg-inset p-3">
               <div className="mb-1.5 flex items-center justify-between text-[11px]">
                 <span className="text-slate-300">{dubProgress.detail}</span>
                 <span className="font-mono text-cyan-300">
