@@ -32,7 +32,8 @@ try {
     }
     foreach ($doc in @("README.md", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE")) {
         $src = Join-Path $repoRoot $doc
-        if (Test-Path $src) { Copy-Item $src (Join-Path $stageDir $doc) }
+        if (-not (Test-Path $src)) { throw "Missing required release document: $src" }
+        Copy-Item $src (Join-Path $stageDir $doc)
     }
 
     # Record build provenance (toolchain versions + commit SHA)
