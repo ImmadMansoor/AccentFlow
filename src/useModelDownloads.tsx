@@ -74,7 +74,7 @@ export function DownloadStatus({ job }: { job: ModelDownloads }) {
       : p?.stage === "extracting"
         ? "Extracting…"
         : p
-          ? `${formatDownloadMb(p.bytes_downloaded)}${p.total_bytes > 0 ? ` / ${formatDownloadMb(p.total_bytes)}` : ""} MB`
+          ? `${formatDownloadMb(p.bytes_downloaded)}${p.total_bytes > 0 ? ` / ${formatDownloadMb(p.total_bytes)}` : ""} MiB`
           : "Preparing…";
   return (
     <div className="rounded-xl border border-cyan-900 bg-cyan-950/30 p-3 text-xs text-cyan-200">

@@ -44,7 +44,7 @@ function fmtSec(sec: number): string {
 }
 
 function fmtMb(bytes: number): string {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
 export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingPath }) => {

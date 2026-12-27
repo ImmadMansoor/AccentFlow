@@ -146,6 +146,12 @@ pub enum ModelError {
         downloaded: u64,
         expected: u64,
     },
+    #[error("Checksum mismatch for '{asset}' (expected {expected}, got {actual}). Retry the download.")]
+    ChecksumMismatch {
+        asset: String,
+        expected: String,
+        actual: String,
+    },
     #[error("HTTP download error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("Filesystem error: {0}")]
@@ -178,6 +184,28 @@ pub fn ort_providers_dll_path(models_dir: &Path) -> PathBuf {
     models_dir
         .join("runtime")
         .join("onnxruntime_providers_shared.dll")
+}
+
+pub fn ort_repair_marker_path(models_dir: &Path) -> PathBuf {
+    models_dir
+        .join("runtime")
+        .join(".runtime-repair-in-progress")
+}
+
+fn runtime_repair_in_progress(models_dir: &Path) -> bool {
+    match ort_repair_marker_path(models_dir).try_exists() {
+        Ok(false) => false,
+        Ok(true) | Err(_) => true,
+    }
+}
+
+fn runtime_pair_status(models_dir: &Path) -> (bool, u64) {
+    let ort_path = ort_dll_path(models_dir);
+    let (ort_main_ok, ort_main_bytes) = file_size_if_exists(&ort_path);
+    let ort_prov_path = ort_providers_dll_path(models_dir);
+    let (ort_prov_ok, ort_prov_bytes) = file_size_if_exists(&ort_prov_path);
+    let rt_ok = !runtime_repair_in_progress(models_dir) && ort_main_ok && ort_prov_ok;
+    (rt_ok, ort_main_bytes + ort_prov_bytes)
 }
 
 pub fn silero_vad_path(models_dir: &Path) -> PathBuf {
@@ -237,12 +265,7 @@ fn file_size_if_exists(path: &Path) -> (bool, u64) {
 }
 
 pub fn inspect_model_pack(models_dir: &Path) -> ModelPackStatus {
-    let ort_path = ort_dll_path(models_dir);
-    let (ort_main_ok, ort_main_bytes) = file_size_if_exists(&ort_path);
-    let ort_prov_path = ort_providers_dll_path(models_dir);
-    let (ort_prov_ok, ort_prov_bytes) = file_size_if_exists(&ort_prov_path);
-    let rt_ok = ort_main_ok && ort_prov_ok;
-    let rt_bytes = ort_main_bytes + ort_prov_bytes;
+    let (rt_ok, rt_bytes) = runtime_pair_status(models_dir);
 
     let vad_path = silero_vad_path(models_dir);
     let (vad_ok, vad_bytes) = file_size_if_exists(&vad_path);
@@ -373,6 +396,7 @@ fn finalize_staged_download(
     downloaded: u64,
     expected_bytes: u64,
     hash_hex: &str,
+    expected_sha256: Option<&str>,
 ) -> Result<(), ModelError> {
     if downloaded == 0 || (expected_bytes > 0 && downloaded != expected_bytes) {
         let _ = fs::remove_file(tmp_path);
@@ -386,73 +410,166 @@ fn finalize_staged_download(
         let _ = fs::remove_file(tmp_path);
         return Err(ModelError::InvalidEncoder);
     }
+    if let Some(expected_hash) = expected_sha256 {
+        if !hash_hex.eq_ignore_ascii_case(expected_hash) {
+            let _ = fs::remove_file(tmp_path);
+            return Err(ModelError::ChecksumMismatch {
+                asset: asset_label.into(),
+                expected: expected_hash.into(),
+                actual: hash_hex.into(),
+            });
+        }
+    }
     fs::rename(tmp_path, dest)?;
     Ok(())
 }
 
-fn extract_ort_dlls_atomic(zip_path: &Path, runtime_dir: &Path) -> Result<(), ModelError> {
+fn finalize_and_emit_verified<F>(
+    tmp_path: &Path,
+    dest: &Path,
+    asset_id: &str,
+    asset_label: &str,
+    downloaded: u64,
+    total_bytes: u64,
+    hash_hex: &str,
+    expected_sha256: Option<&str>,
+    step_idx: usize,
+    total_steps: usize,
+    on_progress: &mut F,
+) -> Result<(), ModelError>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    finalize_staged_download(
+        tmp_path,
+        dest,
+        asset_label,
+        downloaded,
+        total_bytes,
+        hash_hex,
+        expected_sha256,
+    )?;
+    on_progress(DownloadProgressEvent {
+        asset_id: asset_id.into(),
+        asset_label: asset_label.into(),
+        bytes_downloaded: downloaded,
+        total_bytes: total_bytes.max(downloaded),
+        overall_percent: ((step_idx as f32 + 1.0) / total_steps as f32) * 100.0,
+        stage: "verified".into(),
+        step_index: step_idx + 1,
+        total_steps,
+    });
+    Ok(())
+}
+
+fn extract_ort_dlls_with_renamer<R>(
+    zip_path: &Path,
+    runtime_dir: &Path,
+    mut rename_fn: R,
+) -> Result<(), ModelError>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let zip_file = File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(zip_file)?;
     fs::create_dir_all(runtime_dir)?;
 
-    let mut extracted_main = false;
-    let mut extracted_providers = false;
+    let main_dest = runtime_dir.join("onnxruntime.dll");
+    let prov_dest = runtime_dir.join("onnxruntime_providers_shared.dll");
+    let main_part = runtime_dir.join("onnxruntime.dll.part");
+    let prov_part = runtime_dir.join("onnxruntime_providers_shared.dll.part");
+    let marker_path = runtime_dir.join(".runtime-repair-in-progress");
 
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let name = entry.name().replace('\\', "/");
-        if name.ends_with("/lib/onnxruntime.dll")
-            || name.ends_with("/lib/onnxruntime_providers_shared.dll")
-        {
-            let file_name = Path::new(&name)
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .to_string();
-            let dest = runtime_dir.join(&file_name);
-            let tmp_path = dest.with_extension("part");
+    let mut staged_main = false;
+    let mut staged_prov = false;
 
-            let write_res = (|| -> Result<usize, ModelError> {
-                let mut out = File::create(&tmp_path)?;
-                let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                out.write_all(&buf)?;
-                out.flush()?;
-                Ok(buf.len())
-            })();
+    let stage_res: Result<(), ModelError> = (|| {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let name = entry.name().replace('\\', "/");
+            let (part_path, is_main) = if name.ends_with("/lib/onnxruntime.dll") {
+                (&main_part, true)
+            } else if name.ends_with("/lib/onnxruntime_providers_shared.dll") {
+                (&prov_part, false)
+            } else {
+                continue;
+            };
 
-            match write_res {
-                Ok(0) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(ModelError::IncompleteDownload {
-                        asset: file_name,
-                        downloaded: 0,
-                        expected: 0,
-                    });
-                }
-                Ok(_) => {
-                    fs::rename(&tmp_path, &dest)?;
-                    if file_name == "onnxruntime.dll" {
-                        extracted_main = true;
-                    } else if file_name == "onnxruntime_providers_shared.dll" {
-                        extracted_providers = true;
-                    }
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e);
-                }
+            let mut out = File::create(part_path)?;
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            if buf.is_empty() {
+                return Err(ModelError::IncompleteDownload {
+                    asset: if is_main {
+                        "onnxruntime.dll".into()
+                    } else {
+                        "onnxruntime_providers_shared.dll".into()
+                    },
+                    downloaded: 0,
+                    expected: 0,
+                });
+            }
+            out.write_all(&buf)?;
+            out.flush()?;
+            out.sync_all()?;
+            if is_main {
+                staged_main = true;
+            } else {
+                staged_prov = true;
             }
         }
+
+        if !staged_main || !staged_prov {
+            return Err(ModelError::Missing(
+                "ONNX Runtime ZIP missing required DLLs (onnxruntime.dll / onnxruntime_providers_shared.dll)".into(),
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stage_res {
+        let _ = fs::remove_file(&main_part);
+        let _ = fs::remove_file(&prov_part);
+        return Err(err);
     }
 
-    if !extracted_main || !extracted_providers {
-        return Err(ModelError::Missing(
-            "ONNX Runtime ZIP missing required DLLs (onnxruntime.dll / onnxruntime_providers_shared.dll)".into(),
-        ));
+    // Both staged files are validated and non-empty. Mark repair in progress on disk before
+    // replacing either destination so any interruption between renames forces full repair on retry.
+    let marker_res: Result<(), ModelError> = (|| {
+        let mut marker = File::options()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&marker_path)?;
+        marker.write_all(b"ort-repair-in-progress\n")?;
+        marker.flush()?;
+        marker.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = marker_res {
+        let _ = fs::remove_file(&main_part);
+        let _ = fs::remove_file(&prov_part);
+        return Err(err);
     }
 
+    if let Err(err) = rename_fn(&main_part, &main_dest) {
+        let _ = fs::remove_file(&main_part);
+        let _ = fs::remove_file(&prov_part);
+        return Err(ModelError::Io(err));
+    }
+
+    if let Err(err) = rename_fn(&prov_part, &prov_dest) {
+        let _ = fs::remove_file(&prov_part);
+        return Err(ModelError::Io(err));
+    }
+
+    // Only clear the repair marker once BOTH DLL replacements have succeeded.
+    fs::remove_file(&marker_path)?;
     Ok(())
+}
+
+fn extract_ort_dlls_atomic(zip_path: &Path, runtime_dir: &Path) -> Result<(), ModelError> {
+    extract_ort_dlls_with_renamer(zip_path, runtime_dir, |from, to| fs::rename(from, to))
 }
 
 async fn download_file_atomic<F>(
@@ -461,6 +578,7 @@ async fn download_file_atomic<F>(
     dest: &Path,
     asset_id: &str,
     asset_label: &str,
+    expected_sha256: Option<&str>,
     step_idx: usize,
     total_steps: usize,
     on_progress: &mut F,
@@ -530,17 +648,19 @@ where
     }
 
     let hash_hex = format!("{:x}", hasher.finalize());
-    finalize_staged_download(&tmp_path, dest, asset_label, downloaded, total_bytes, &hash_hex)?;
-    on_progress(DownloadProgressEvent {
-        asset_id: asset_id.into(),
-        asset_label: asset_label.into(),
-        bytes_downloaded: downloaded,
-        total_bytes: total_bytes.max(downloaded),
-        overall_percent: ((step_idx as f32 + 1.0) / total_steps as f32) * 100.0,
-        stage: "verified".into(),
-        step_index: step_idx + 1,
+    finalize_and_emit_verified(
+        &tmp_path,
+        dest,
+        asset_id,
+        asset_label,
+        downloaded,
+        total_bytes,
+        &hash_hex,
+        expected_sha256,
+        step_idx,
         total_steps,
-    });
+        on_progress,
+    )?;
     Ok(hash_hex)
 }
 
@@ -562,10 +682,8 @@ where
     let total_steps = 7 + 6 + AUDITED_VOICE_ALLOWLIST.len();
     let mut step = 0usize;
 
-    // 1. ONNX Runtime v1.32.0 CPU DLLs
-    let ort_dll = ort_dll_path(models_dir);
-    let ort_prov_dll = ort_providers_dll_path(models_dir);
-    if !file_size_if_exists(&ort_dll).0 || !file_size_if_exists(&ort_prov_dll).0 {
+    // 1. ONNX Runtime v1.32.0 CPU DLLs (checks both DLLs AND absence of repair-in-progress marker)
+    if !runtime_pair_status(models_dir).0 {
         let zip_path = models_dir.join("runtime").join("ort-win-x64.zip");
         download_file_atomic(
             &client,
@@ -573,6 +691,7 @@ where
             &zip_path,
             "onnxruntime_cpu",
             "ONNX Runtime v1.32.0 CPU",
+            None,
             step,
             total_steps,
             &mut on_progress,
@@ -606,6 +725,7 @@ where
             &vad_dest,
             "silero_vad",
             "Silero VAD v5 ONNX",
+            None,
             step,
             total_steps,
             &mut on_progress,
@@ -633,6 +753,11 @@ where
                 &dest,
                 "parakeet_tdt_v2_int8",
                 label,
+                if filename == ENCODER_FILE {
+                    Some(ENCODER_SHA256)
+                } else {
+                    None
+                },
                 step,
                 total_steps,
                 &mut on_progress,
@@ -662,6 +787,7 @@ where
                 &dest,
                 "pocket_tts_int8",
                 label,
+                None,
                 step,
                 total_steps,
                 &mut on_progress,
@@ -684,6 +810,7 @@ where
                 &dest,
                 "pocket_tts_int8",
                 &format!("Audited Voice: {} ({}, {})", v.id, v.accent, v.license),
+                None,
                 step,
                 total_steps,
                 &mut on_progress,
@@ -736,52 +863,42 @@ where
 
     let gen_dest = dir.join("generator.onnx");
     if !file_size_if_exists(&gen_dest).0 {
-        let sha = download_file_atomic(
+        download_file_atomic(
             &client,
             &format!("{AUDIOSEAL_BASE_URL}/generator.onnx"),
             &gen_dest,
             "audioseal_onnx",
-            "Meta AudioSeal Generator ONNX (~57 MB)",
+            "Meta AudioSeal Generator ONNX (~57 MiB)",
+            Some(AUDIOSEAL_GENERATOR_SHA256),
             0,
             total_steps,
             &mut on_progress,
         )
         .await?;
-        if sha != AUDIOSEAL_GENERATOR_SHA256 {
-            let _ = fs::remove_file(&gen_dest);
-            return Err(ModelError::Missing(format!(
-                "AudioSeal generator SHA-256 mismatch: expected {AUDIOSEAL_GENERATOR_SHA256}, got {sha}"
-            )));
-        }
     }
 
     if include_detector {
         let det_dest = dir.join("detector.onnx");
         if !file_size_if_exists(&det_dest).0 {
-            let sha = download_file_atomic(
+            download_file_atomic(
                 &client,
                 &format!("{AUDIOSEAL_BASE_URL}/detector.onnx"),
                 &det_dest,
                 "audioseal_onnx",
-                "Meta AudioSeal Detector ONNX (~34 MB)",
+                "Meta AudioSeal Detector ONNX (~34 MiB)",
+                Some(AUDIOSEAL_DETECTOR_SHA256),
                 1,
                 total_steps,
                 &mut on_progress,
             )
             .await?;
-            if sha != AUDIOSEAL_DETECTOR_SHA256 {
-                let _ = fs::remove_file(&det_dest);
-                return Err(ModelError::Missing(format!(
-                    "AudioSeal detector SHA-256 mismatch: expected {AUDIOSEAL_DETECTOR_SHA256}, got {sha}"
-                )));
-            }
         }
     }
 
     Ok(inspect_model_pack(models_dir))
 }
 
-/// Phase 4 Optional Add-On: Download MIT HTDemucs v4 Vocals Specialist ONNX (~166 MB).
+/// Phase 4 Optional Add-On: Download MIT HTDemucs v4 Vocals Specialist ONNX (~166 MiB).
 pub async fn download_htdemucs_addon<F>(
     models_dir: &Path,
     mut on_progress: F,
@@ -800,7 +917,8 @@ where
             HTDEMUCS_VOCALS_URL,
             &dest,
             "htdemucs_vocals",
-            "HTDemucs v4 Vocals Specialist ONNX (~166 MB)",
+            "HTDemucs v4 Vocals Specialist ONNX (~166 MiB)",
+            None,
             0,
             1,
             &mut on_progress,
@@ -875,7 +993,8 @@ mod tests {
 
         // Empty file must be rejected and cleaned up
         fs::write(&tmp, b"").unwrap();
-        let err = finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 0, 1024, "deadbeef");
+        let err =
+            finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 0, 1024, "deadbeef", None);
         assert!(matches!(
             err,
             Err(ModelError::IncompleteDownload {
@@ -889,7 +1008,15 @@ mod tests {
 
         // Truncated non-encoder file when Content-Length is known must be rejected and cleaned up
         fs::write(&tmp, b"partial-bytes").unwrap();
-        let err = finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 13, 1024, "deadbeef");
+        let err = finalize_staged_download(
+            &tmp,
+            &dest,
+            "Pocket TTS Flow LM",
+            13,
+            1024,
+            "deadbeef",
+            None,
+        );
         assert!(matches!(
             err,
             Err(ModelError::IncompleteDownload {
@@ -903,13 +1030,15 @@ mod tests {
 
         // Exact expected size publishes atomically
         fs::write(&tmp, b"complete-data").unwrap();
-        finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 13, 13, "deadbeef").unwrap();
+        finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 13, 13, "deadbeef", None)
+            .unwrap();
         assert!(!tmp.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"complete-data");
 
         // Unknown Content-Length (0) with non-empty body also publishes cleanly
         fs::write(&tmp, b"chunked-body").unwrap();
-        finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 12, 0, "deadbeef").unwrap();
+        finalize_staged_download(&tmp, &dest, "Pocket TTS Flow LM", 12, 0, "deadbeef", None)
+            .unwrap();
         assert!(!tmp.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"chunked-body");
 
@@ -917,64 +1046,185 @@ mod tests {
     }
 
     #[test]
-    fn extract_ort_dlls_atomic_stages_both_dlls_and_requires_both_in_inspect() {
+    fn audioseal_checksum_mismatch_rejects_before_rename_and_emits_no_verified_event() {
+        let dir = std::env::temp_dir().join(format!(
+            "accentflow-audioseal-sha-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let as_dir = audioseal_dir(&dir);
+        fs::create_dir_all(&as_dir).unwrap();
+
+        let gen_dest = as_dir.join("generator.onnx");
+        let gen_tmp = gen_dest.with_extension("part");
+        let mut events: Vec<DownloadProgressEvent> = Vec::new();
+
+        // 1. Mismatch with NO existing destination -> fails, no verified event, no .part, audioseal_ready == false
+        fs::write(&gen_tmp, b"bad!").unwrap();
+        let err = finalize_and_emit_verified(
+            &gen_tmp,
+            &gen_dest,
+            "audioseal_onnx",
+            "Meta AudioSeal Generator ONNX",
+            4,
+            4,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some(AUDIOSEAL_GENERATOR_SHA256),
+            0,
+            1,
+            &mut |ev| events.push(ev),
+        );
+        assert!(matches!(err, Err(ModelError::ChecksumMismatch { .. })));
+        assert!(events.is_empty(), "must not emit verified event on mismatch");
+        assert!(!gen_tmp.exists(), "must remove .part on mismatch");
+        assert!(!gen_dest.exists(), "must not publish mismatched file");
+        assert!(!inspect_model_pack(&dir).audioseal_ready);
+
+        // 2. Mismatch WITH an existing good destination -> fails, preserves prior destination untouched
+        fs::write(&gen_dest, b"existing-good-generator").unwrap();
+        fs::write(&gen_tmp, b"corrupt-new").unwrap();
+        let err = finalize_and_emit_verified(
+            &gen_tmp,
+            &gen_dest,
+            "audioseal_onnx",
+            "Meta AudioSeal Generator ONNX",
+            11,
+            11,
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            Some(AUDIOSEAL_GENERATOR_SHA256),
+            0,
+            1,
+            &mut |ev| events.push(ev),
+        );
+        assert!(matches!(err, Err(ModelError::ChecksumMismatch { .. })));
+        assert!(events.is_empty());
+        assert!(!gen_tmp.exists());
+        assert_eq!(fs::read(&gen_dest).unwrap(), b"existing-good-generator");
+
+        // 3. Matching digest publishes and emits exactly one verified event
+        fs::write(&gen_tmp, b"valid-generator").unwrap();
+        finalize_and_emit_verified(
+            &gen_tmp,
+            &gen_dest,
+            "audioseal_onnx",
+            "Meta AudioSeal Generator ONNX",
+            15,
+            15,
+            AUDIOSEAL_GENERATOR_SHA256,
+            Some(AUDIOSEAL_GENERATOR_SHA256),
+            0,
+            1,
+            &mut |ev| events.push(ev),
+        )
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stage, "verified");
+        assert!(!gen_tmp.exists());
+        assert_eq!(fs::read(&gen_dest).unwrap(), b"valid-generator");
+        assert!(inspect_model_pack(&dir).audioseal_ready);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_ort_dlls_atomic_handles_legacy_upgrade_onesided_zips_and_interrupted_rename() {
         let dir = std::env::temp_dir().join(format!(
             "accentflow-ort-extract-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-
-        let good_zip = dir.join("ort-good.zip");
-        {
-            let file = File::create(&good_zip).unwrap();
-            let mut writer = zip::ZipWriter::new(file);
-            let opts = zip::write::SimpleFileOptions::default();
-            writer
-                .start_file("onnxruntime-win-x64-1.32.0/lib/onnxruntime.dll", opts)
-                .unwrap();
-            writer.write_all(b"MZ-main-dll").unwrap();
-            writer
-                .start_file(
-                    "onnxruntime-win-x64-1.32.0/lib/onnxruntime_providers_shared.dll",
-                    opts,
-                )
-                .unwrap();
-            writer.write_all(b"MZ-prov-dll").unwrap();
-            writer.finish().unwrap();
-        }
-
         let runtime_dir = dir.join("runtime");
-        extract_ort_dlls_atomic(&good_zip, &runtime_dir).unwrap();
-        assert_eq!(fs::read(ort_dll_path(&dir)).unwrap(), b"MZ-main-dll");
-        assert_eq!(
-            fs::read(ort_providers_dll_path(&dir)).unwrap(),
-            b"MZ-prov-dll"
-        );
-        assert!(!ort_dll_path(&dir).with_extension("part").exists());
-        assert!(!ort_providers_dll_path(&dir).with_extension("part").exists());
-        assert!(inspect_model_pack(&dir).runtime_ready);
 
-        // Removing providers DLL must mark runtime_ready = false
-        fs::remove_file(ort_providers_dll_path(&dir)).unwrap();
-        assert!(!inspect_model_pack(&dir).runtime_ready);
-
-        // Incomplete ZIP missing providers DLL must fail explicitly
-        let bad_zip = dir.join("ort-bad.zip");
-        {
-            let file = File::create(&bad_zip).unwrap();
+        let make_zip = |path: &Path, include_main: bool, include_prov: bool, main_b: &[u8], prov_b: &[u8]| {
+            let file = File::create(path).unwrap();
             let mut writer = zip::ZipWriter::new(file);
             let opts = zip::write::SimpleFileOptions::default();
-            writer
-                .start_file("onnxruntime-win-x64-1.32.0/lib/onnxruntime.dll", opts)
-                .unwrap();
-            writer.write_all(b"MZ-main-only").unwrap();
+            if include_main {
+                writer
+                    .start_file("onnxruntime-win-x64-1.32.0/lib/onnxruntime.dll", opts)
+                    .unwrap();
+                writer.write_all(main_b).unwrap();
+            }
+            if include_prov {
+                writer
+                    .start_file(
+                        "onnxruntime-win-x64-1.32.0/lib/onnxruntime_providers_shared.dll",
+                        opts,
+                    )
+                    .unwrap();
+                writer.write_all(prov_b).unwrap();
+            }
             writer.finish().unwrap();
-        }
+        };
+
+        // 1. Offline upgrade: existing valid unmarked pair stays runtime_ready == true
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(ort_dll_path(&dir), b"legacy-main").unwrap();
+        fs::write(ort_providers_dll_path(&dir), b"legacy-prov").unwrap();
+        assert!(inspect_model_pack(&dir).runtime_ready);
+        assert!(runtime_pair_status(&dir).0);
+
+        // 2. One-sided ZIP (main only) against pre-existing providers DLL must NOT publish main or flip ready!
+        fs::remove_file(ort_dll_path(&dir)).unwrap();
+        assert!(!inspect_model_pack(&dir).runtime_ready);
+        let main_only_zip = dir.join("ort-main-only.zip");
+        make_zip(&main_only_zip, true, false, b"new-main-only", b"");
         assert!(matches!(
-            extract_ort_dlls_atomic(&bad_zip, &runtime_dir),
+            extract_ort_dlls_atomic(&main_only_zip, &runtime_dir),
             Err(ModelError::Missing(_))
         ));
+        assert!(!ort_dll_path(&dir).exists(), "must not publish partial main DLL");
+        assert!(!inspect_model_pack(&dir).runtime_ready);
+        assert!(!ort_repair_marker_path(&dir).exists());
+
+        // 3. One-sided ZIP (providers only) against pre-existing main DLL must NOT publish providers or flip ready!
+        fs::remove_file(ort_providers_dll_path(&dir)).unwrap();
+        fs::write(ort_dll_path(&dir), b"old-main-only").unwrap();
+        assert!(!inspect_model_pack(&dir).runtime_ready);
+        let prov_only_zip = dir.join("ort-prov-only.zip");
+        make_zip(&prov_only_zip, false, true, b"", b"new-prov-only");
+        assert!(matches!(
+            extract_ort_dlls_atomic(&prov_only_zip, &runtime_dir),
+            Err(ModelError::Missing(_))
+        ));
+        assert!(!ort_providers_dll_path(&dir).exists(), "must not publish partial providers DLL");
+        assert!(!inspect_model_pack(&dir).runtime_ready);
+        assert!(!ort_repair_marker_path(&dir).exists());
+
+        // 4. Simulated interrupted second rename (even when two non-empty final files exist!)
+        // leaves .runtime-repair-in-progress so runtime_ready stays false and retry repairs the pair.
+        fs::write(ort_providers_dll_path(&dir), b"old-prov").unwrap();
+        let good_zip = dir.join("ort-good.zip");
+        make_zip(&good_zip, true, true, b"MZ-main-v2", b"MZ-prov-v2");
+
+        let mut rename_calls = 0usize;
+        let interrupted = extract_ort_dlls_with_renamer(&good_zip, &runtime_dir, |from, to| {
+            rename_calls += 1;
+            if rename_calls == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated crash on second rename",
+                ));
+            }
+            fs::rename(from, to)
+        });
+        assert!(matches!(interrupted, Err(ModelError::Io(_))));
+        assert!(ort_repair_marker_path(&dir).exists(), "marker must persist after failed second rename");
+        // Both final files are non-empty, yet marker forces runtime_ready == false and prevents skip!
+        assert!(ort_dll_path(&dir).exists() && ort_providers_dll_path(&dir).exists());
+        assert!(!inspect_model_pack(&dir).runtime_ready);
+        assert!(!runtime_pair_status(&dir).0);
+
+        // 5. Retry with good ZIP repairs both DLLs, clears marker, and restores runtime_ready == true
+        extract_ort_dlls_atomic(&good_zip, &runtime_dir).unwrap();
+        assert_eq!(fs::read(ort_dll_path(&dir)).unwrap(), b"MZ-main-v2");
+        assert_eq!(fs::read(ort_providers_dll_path(&dir)).unwrap(), b"MZ-prov-v2");
+        assert!(!ort_repair_marker_path(&dir).exists());
+        assert!(!runtime_dir.join("onnxruntime.dll.part").exists());
+        assert!(!runtime_dir.join("onnxruntime_providers_shared.dll.part").exists());
+        assert!(inspect_model_pack(&dir).runtime_ready);
+        assert!(runtime_pair_status(&dir).0);
 
         let _ = fs::remove_dir_all(&dir);
     }
