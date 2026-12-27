@@ -356,7 +356,14 @@ pub enum DaemonResponse {
     DspConfig(DspConfig),
     PhraseCaptureStarted { generation: u64 },
     LiveTapStarted { generation: u64 },
-    LiveAudioChunk { samples_48k: Vec<f32>, generation: u64 },
+    LiveAudioChunk {
+        samples_48k: Vec<f32>,
+        generation: u64,
+        #[serde(default)]
+        tap_active: bool,
+        #[serde(default)]
+        dropped_blocks: u64,
+    },
     Ok { message: String },
     Error { message: String },
 }

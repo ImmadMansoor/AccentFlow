@@ -482,7 +482,11 @@ export const LivePhraseView: React.FC<Props> = ({
               onPointerDown={handlePointerDown}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerCancel}
-              disabled={converting || (isTauriRuntime() && !modelStatus?.all_phase3_ready)}
+              disabled={
+                converting ||
+                handsFreeRunning ||
+                (isTauriRuntime() && !modelStatus?.all_phase3_ready)
+              }
               className={`flex h-28 w-28 cursor-pointer flex-col items-center justify-center rounded-full border-2 font-bold transition select-none touch-none disabled:cursor-not-allowed disabled:opacity-40 ${
                 holding
                   ? "scale-105 border-rose-400 bg-rose-500/25 text-rose-100 shadow-[0_0_36px_rgba(244,63,94,0.45)]"

@@ -32,8 +32,16 @@ const MAX_PHRASE_CAPTURE_SAMPLES: usize = CANONICAL_SAMPLE_RATE as usize * MAX_P
 
 /// Bounded capacity of the off-realtime Studio WAV writer channel (256 * 10 ms = 2.56 s disk stall headroom).
 const WAV_WRITER_QUEUE_FRAMES: usize = 256;
-/// Bounded capacity of the Gate 2 Hands-Free live capture tap ring (4 s @ 48 kHz = 192,000 samples).
-const LIVE_TAP_MAX_SAMPLES: usize = CANONICAL_SAMPLE_RATE as usize * 4;
+/// Bounded capacity of the Gate 2 Hands-Free live capture tap queue (400 * 10 ms = 4.0 s @ 48 kHz).
+const LIVE_TAP_MAX_BLOCKS: usize = 400;
+
+#[derive(Debug, Clone)]
+struct LiveTapBlock {
+    generation: u64,
+    #[allow(dead_code)]
+    seq: u64,
+    samples: [f32; RNNOISE_FRAME_SIZE],
+}
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -101,7 +109,9 @@ struct SharedState {
     mic_test_capture: Mutex<Option<MicTestBuffer>>,
     last_mic_test_audio: Mutex<Vec<f32>>,
     phrase_capture: Mutex<Option<Vec<f32>>>,
-    live_tap_buf: Mutex<Option<VecDeque<f32>>>,
+    live_tap_buf: Mutex<Option<VecDeque<LiveTapBlock>>>,
+    live_tap_seq: AtomicU64,
+    live_tap_dropped_blocks: AtomicU64,
     converted_stream_resampler: Mutex<Option<(u64, u32, StreamingToCanonicalResampler)>>,
 }
 
@@ -121,6 +131,16 @@ impl SharedState {
         self.output_mode.store(mode_to_u8(next_mode), Ordering::Release);
         self.converted_expected.store(false, Ordering::Release);
         let next_gen = self.output_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Clear any buffered pre-transition live tap blocks and streaming resampler state immediately
+        // so audio captured while Muted or in a previous turn can NEVER leak after unmute/mode switch!
+        if let Ok(mut tap) = self.live_tap_buf.lock() {
+            if let Some(ref mut q) = *tap {
+                q.clear();
+            }
+        }
+        if let Ok(mut resamp) = self.converted_stream_resampler.lock() {
+            *resamp = None;
+        }
         if let Ok(mut t) = self.telemetry.lock() {
             t.output_mode = next_mode;
             t.output_generation = next_gen;
@@ -205,6 +225,8 @@ impl AudioEngine {
                 last_mic_test_audio: Mutex::new(Vec::new()),
                 phrase_capture: Mutex::new(None),
                 live_tap_buf: Mutex::new(None),
+                live_tap_seq: AtomicU64::new(0),
+                live_tap_dropped_blocks: AtomicU64::new(0),
                 converted_stream_resampler: Mutex::new(None),
             }),
             capture_stop: Arc::new(AtomicBool::new(false)),
@@ -572,11 +594,9 @@ impl AudioEngine {
         Ok(gen)
     }
 
-    /// Discard an in-progress phrase capture without writing or transmitting.
+    /// Discard an in-progress Push-to-Talk phrase capture without affecting any active Hands-Free tap.
     pub fn cancel_phrase_capture(&self) {
         *self.shared.phrase_capture.lock().unwrap() = None;
-        *self.shared.live_tap_buf.lock().unwrap() = None;
-        *self.shared.converted_stream_resampler.lock().unwrap() = None;
         let mut t = self.shared.telemetry.lock().unwrap();
         t.phrase_capturing = false;
         t.phrase_capture_seconds = 0.0;
@@ -607,7 +627,8 @@ impl AudioEngine {
         Ok(samples.len())
     }
 
-    /// Gate 2 Hands-Free Live Mode: start tapping cleaned 48 kHz frames into a bounded IPC ring.
+    /// Gate 2 Hands-Free Live Mode: start tapping cleaned 48 kHz frames into a generation-tagged
+    /// bounded IPC queue.
     pub fn start_live_stream_tap(&self) -> Result<u64, AudioError> {
         {
             let t = self.shared.telemetry.lock().unwrap();
@@ -615,26 +636,55 @@ impl AudioEngine {
                 return Err(AudioError::NotRunning);
             }
         }
-        *self.shared.live_tap_buf.lock().unwrap() = Some(VecDeque::with_capacity(48_000));
+        self.shared.live_tap_dropped_blocks.store(0, Ordering::Relaxed);
+        *self.shared.live_tap_buf.lock().unwrap() =
+            Some(VecDeque::with_capacity(LIVE_TAP_MAX_BLOCKS));
         Ok(self.shared.current_generation())
     }
 
-    /// Gate 2 Hands-Free Live Mode: drain available cleaned 48 kHz frames (up to 4800 = 100 ms per poll).
-    pub fn poll_live_stream_audio(&self) -> (Vec<f32>, u64) {
-        let gen = self.shared.current_generation();
+    /// Gate 2 Hands-Free Live Mode: drain available generation-matching cleaned 48 kHz frames
+    /// (up to 10 blocks = 4,800 samples = 100 ms per poll). Never re-tags stale blocks with a newer generation!
+    pub fn poll_live_stream_audio(&self) -> (Vec<f32>, u64, bool, u64) {
+        let cur_gen = self.shared.current_generation();
+        let dropped = self
+            .shared
+            .live_tap_dropped_blocks
+            .swap(0, Ordering::Relaxed);
         let mut guard = self.shared.live_tap_buf.lock().unwrap();
         let Some(ref mut q) = *guard else {
-            return (Vec::new(), gen);
+            return (Vec::new(), cur_gen, false, dropped);
         };
-        let take = q.len().min(4800);
-        let samples: Vec<f32> = q.drain(..take).collect();
-        (samples, gen)
+        let mut samples = Vec::with_capacity(RNNOISE_FRAME_SIZE * 10);
+        let mut blocks_taken = 0usize;
+        while blocks_taken < 10 {
+            let Some(block) = q.pop_front() else {
+                break;
+            };
+            // Strictly discard any block captured under an older generation (never re-tag as current!)
+            if block.generation != cur_gen {
+                continue;
+            }
+            samples.extend_from_slice(&block.samples);
+            blocks_taken += 1;
+        }
+        (samples, cur_gen, true, dropped)
     }
 
-    /// Gate 2 Hands-Free Live Mode: stop tapping live capture frames and clear persistent resampler.
-    pub fn stop_live_stream_tap(&self) {
+    /// Gate 2 Hands-Free Live Mode: stop tapping live capture frames, invalidate the active stream
+    /// generation, and flush queued converted playback immediately.
+    pub fn stop_live_stream_tap(&self) -> Result<(), AudioError> {
         *self.shared.live_tap_buf.lock().unwrap() = None;
         *self.shared.converted_stream_resampler.lock().unwrap() = None;
+        let mode = self.shared.current_mode();
+        let has_cluster = self.render_cluster.is_some();
+        let new_gen = self.shared.advance_generation(mode, has_cluster);
+        if has_cluster {
+            self.shared
+                .wait_for_render_ack(new_gen, Duration::from_millis(250))?;
+        } else {
+            self.shared.flush_confirmed.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Gate 2 Streaming Playback: push a streaming PCM chunk (e.g. 4-frame 24 kHz Mimi batch)
@@ -1170,13 +1220,34 @@ fn run_capture_session(
                 }
             }
 
-            // Tap cleaned 48 kHz frames for Gate 2 Hands-Free Live Streaming Mode (bounded, non-blocking)
-            if let Ok(mut tap_guard) = shared.live_tap_buf.try_lock() {
-                if let Some(ref mut q) = *tap_guard {
-                    while q.len() + RNNOISE_FRAME_SIZE > LIVE_TAP_MAX_SAMPLES {
-                        q.pop_front();
+            // Tap cleaned 48 kHz frames for Gate 2 Hands-Free Live Streaming Mode:
+            // - Suppressed while OutputMode::Muted so muted speech NEVER buffers into the call tap.
+            // - Every 10 ms block is stamped at capture time with generation & sequence number.
+            // - Overflows and lock-contention skips are counted explicitly in `live_tap_dropped_blocks`.
+            if current_mode != OutputMode::Muted {
+                let cap_gen = shared.current_generation();
+                match shared.live_tap_buf.try_lock() {
+                    Ok(mut tap_guard) => {
+                        if let Some(ref mut q) = *tap_guard {
+                            while q.len() >= LIVE_TAP_MAX_BLOCKS {
+                                q.pop_front();
+                                shared
+                                    .live_tap_dropped_blocks
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let seq = shared.live_tap_seq.fetch_add(1, Ordering::Relaxed);
+                            q.push_back(LiveTapBlock {
+                                generation: cap_gen,
+                                seq,
+                                samples: frame_480,
+                            });
+                        }
                     }
-                    q.extend(frame_480.iter().copied());
+                    Err(_) => {
+                        shared
+                            .live_tap_dropped_blocks
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
 
@@ -1782,5 +1853,102 @@ mod tests {
             .wait_for_render_ack(g2, Duration::from_millis(30))
             .unwrap();
         assert_eq!(eng.validate_virtual_injection_gate(Some(g2)).unwrap(), g2);
+    }
+
+    #[test]
+    fn buffered_audio_across_mute_is_cleared_and_never_retagged_as_current() {
+        let eng = AudioEngine::new();
+        eng.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
+        eng.shared.advance_generation(OutputMode::Converted, false);
+        eng.start_live_stream_tap().unwrap();
+
+        // Enter Muted and simulate a FULL 4-second queue (400 blocks) of muted marker samples
+        let muted_gen = eng.shared.advance_generation(OutputMode::Muted, false);
+        {
+            let mut tap = eng.shared.live_tap_buf.lock().unwrap();
+            let q = tap.as_mut().unwrap();
+            for seq in 0..LIVE_TAP_MAX_BLOCKS {
+                q.push_back(LiveTapBlock {
+                    generation: muted_gen,
+                    seq: seq as u64,
+                    samples: [0.25_f32; RNNOISE_FRAME_SIZE],
+                });
+            }
+        }
+
+        // Return to Converted (new generation) -> advance_generation clears buffered muted blocks
+        let fresh = eng.shared.advance_generation(OutputMode::Converted, false);
+
+        // Even if a stray old-generation block somehow lingered, poll MUST discard it and NEVER re-tag as `fresh`
+        {
+            let mut tap = eng.shared.live_tap_buf.lock().unwrap();
+            let q = tap.as_mut().unwrap();
+            q.push_back(LiveTapBlock {
+                generation: muted_gen,
+                seq: 9999,
+                samples: [0.25_f32; RNNOISE_FRAME_SIZE],
+            });
+            // Followed by genuinely new speech captured under `fresh` generation
+            q.push_back(LiveTapBlock {
+                generation: fresh,
+                seq: 10000,
+                samples: [0.75_f32; RNNOISE_FRAME_SIZE],
+            });
+        }
+
+        let (polled, gen, active, _) = eng.poll_live_stream_audio();
+        assert!(active);
+        assert_eq!(gen, fresh);
+        assert!(
+            polled.iter().all(|&v| (v - 0.75).abs() < 1e-6),
+            "muted marker samples must NEVER appear after unmute"
+        );
+        assert_eq!(
+            polled.len(),
+            RNNOISE_FRAME_SIZE,
+            "first genuinely new block after unmute must survive intact"
+        );
+    }
+
+    #[test]
+    fn stop_live_stream_tap_invalidates_inflight_generation_and_allows_clean_restart() {
+        let eng = AudioEngine::new();
+        eng.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
+        let g1 = eng.shared.advance_generation(OutputMode::Converted, false);
+        eng.start_live_stream_tap().unwrap();
+        assert_eq!(eng.validate_virtual_injection_gate(Some(g1)).unwrap(), g1);
+
+        // Stop live stream tap -> MUST invalidate g1 immediately!
+        eng.stop_live_stream_tap().unwrap();
+        let stale = eng.validate_virtual_injection_gate(Some(g1)).unwrap_err();
+        assert!(
+            matches!(stale, AudioError::StaleGeneration { expected, .. } if expected == g1),
+            "old token MUST be rejected after stop_live_stream_tap, got {stale:?}"
+        );
+
+        // Polling an absent tap must explicitly report tap_active == false
+        let (samples, _, active, _) = eng.poll_live_stream_audio();
+        assert!(!active && samples.is_empty());
+
+        // Rapid restart obtains a fresh generation that passes admission cleanly
+        let g2 = eng.start_live_stream_tap().unwrap();
+        assert!(g2 > g1);
+        assert_eq!(eng.validate_virtual_injection_gate(Some(g2)).unwrap(), g2);
+    }
+
+    #[test]
+    fn cancelling_ptt_preserves_handsfree_tap() {
+        let eng = AudioEngine::new();
+        eng.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
+        eng.shared.advance_generation(OutputMode::Converted, false);
+        eng.start_live_stream_tap().unwrap();
+
+        eng.start_phrase_capture().unwrap();
+        eng.cancel_phrase_capture();
+
+        assert!(
+            eng.shared.live_tap_buf.lock().unwrap().is_some(),
+            "PTT cancellation must NOT remove an active hands-free tap"
+        );
     }
 }

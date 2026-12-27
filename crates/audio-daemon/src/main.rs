@@ -236,17 +236,24 @@ fn handle_command(
         }
         DaemonCommand::PollLiveStreamAudio => {
             let guard = engine.lock().unwrap();
-            let (samples_48k, generation) = guard.poll_live_stream_audio();
+            let (samples_48k, generation, tap_active, dropped_blocks) =
+                guard.poll_live_stream_audio();
             DaemonResponse::LiveAudioChunk {
                 samples_48k,
                 generation,
+                tap_active,
+                dropped_blocks,
             }
         }
         DaemonCommand::StopLiveStreamTap => {
             let guard = engine.lock().unwrap();
-            guard.stop_live_stream_tap();
-            DaemonResponse::Ok {
-                message: "Stopped live stream tap".into(),
+            match guard.stop_live_stream_tap() {
+                Ok(()) => DaemonResponse::Ok {
+                    message: "Stopped live stream tap and invalidated stream generation".into(),
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
             }
         }
         DaemonCommand::PushConvertedPcm {

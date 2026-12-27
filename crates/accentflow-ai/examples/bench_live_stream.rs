@@ -170,14 +170,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             chunk_pcm.extend_from_slice(ch);
         })?;
         total_out_speech_sec += m.audio_duration_sec;
-        let trigger_sec = c.end_sec + 0.32; // pause trigger time (or immediate on valley cap)
-        let onset_to_first_ms =
+        let trigger_sec = match c.reason {
+            accentflow_ai::live_vad::ClauseEndReason::Pause => c.end_sec + 0.32,
+            accentflow_ai::live_vad::ClauseEndReason::ValleyCap
+            | accentflow_ai::live_vad::ClauseEndReason::Flush => c.end_sec,
+        };
+        let est_onset_to_first_pcm_ms =
             ((trigger_sec - c.start_sec) * 1000.0) as u64 + m.first_audio_from_start_ms;
         if first_clause_onset_to_audio_ms.is_none() && !m.transcript.trim().is_empty() {
-            first_clause_onset_to_audio_ms = Some(onset_to_first_ms);
+            first_clause_onset_to_audio_ms = Some(est_onset_to_first_pcm_ms);
         }
         println!(
-            "  Clause #{} ({:.2}s–{:.2}s, {:?}): ASR={}ms | TTS_first={}ms | TTS_total={}ms | clause_onset->first={}ms | in={:.2}s -> out={:.2}s",
+            "  Clause #{} ({:.2}s–{:.2}s, {:?}): ASR={}ms | TTS_first={}ms | TTS_total={}ms | est_onset->first_pcm={}ms | in={:.2}s -> out={:.2}s",
             c.clause_id,
             c.start_sec,
             c.end_sec,
@@ -185,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             m.asr_ms,
             m.tts_first_chunk_ms,
             m.tts_total_ms,
-            onset_to_first_ms,
+            est_onset_to_first_pcm_ms,
             clause_in_sec,
             m.audio_duration_sec
         );

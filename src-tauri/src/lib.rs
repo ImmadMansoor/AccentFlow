@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use accentflow_ai::live_vad::{LiveVadConfig, StreamingSileroVad};
 use accentflow_ai::media::ASR_SAMPLE_RATE;
@@ -519,6 +519,11 @@ fn is_live_phrase_warm(state: State<'_, LivePhraseState>) -> bool {
 
 #[tauri::command]
 async fn live_phrase_ptt_start(state: State<'_, LivePhraseState>) -> Result<(), String> {
+    if state.handsfree_running.load(Ordering::Acquire) {
+        return Err(
+            "Stop Hands-Free Live Streaming before using Push-to-Speak.".into(),
+        );
+    }
     match send_to_daemon(DaemonCommand::StartPhraseCapture).await? {
         DaemonResponse::PhraseCaptureStarted { generation } => {
             *state.active_take_generation.lock().unwrap() = Some(generation);
@@ -526,7 +531,7 @@ async fn live_phrase_ptt_start(state: State<'_, LivePhraseState>) -> Result<(), 
         }
         DaemonResponse::Ok { .. } => {
             *state.active_take_generation.lock().unwrap() = None;
-            Ok(())
+            Err("Daemon returned generic Ok without generation token; update/restart audio-daemon.exe before virtual routing.".into())
         }
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected response to StartPhraseCapture".into()),
@@ -599,24 +604,41 @@ async fn live_phrase_ptt_stop(
     let mut phrase_res = result?;
 
     if !phrase_res.transcript.trim().is_empty() && (route_to_virtual || preview_on_speakers) {
-        match send_to_daemon(DaemonCommand::InjectAudioFile {
-            wav_path: phrase_res.wav_path.clone(),
-            route_to_virtual,
-            preview_on_speakers,
-            expected_generation: take_generation,
-        })
-        .await
-        {
-            Ok(DaemonResponse::Ok { .. }) => {}
-            Ok(DaemonResponse::Error { message }) => {
-                // Keep converted WAV & transcript available for Replay while surfacing the routing error!
-                phrase_res.playback_error = Some(message);
+        // Reserve token-free virtual admission strictly for explicit user Replay!
+        if route_to_virtual && take_generation.is_none() {
+            phrase_res.playback_error = Some(
+                "Missing capture generation token — refused automatic virtual routing (saved for deliberate Replay).".into(),
+            );
+            if preview_on_speakers {
+                let _ = send_to_daemon(DaemonCommand::InjectAudioFile {
+                    wav_path: phrase_res.wav_path.clone(),
+                    route_to_virtual: false,
+                    preview_on_speakers: true,
+                    expected_generation: None,
+                })
+                .await;
             }
-            Ok(_) => {
-                phrase_res.playback_error = Some("Unexpected IPC response to InjectAudioFile".into());
-            }
-            Err(err) => {
-                phrase_res.playback_error = Some(err);
+        } else {
+            match send_to_daemon(DaemonCommand::InjectAudioFile {
+                wav_path: phrase_res.wav_path.clone(),
+                route_to_virtual,
+                preview_on_speakers,
+                expected_generation: take_generation,
+            })
+            .await
+            {
+                Ok(DaemonResponse::Ok { .. }) => {}
+                Ok(DaemonResponse::Error { message }) => {
+                    // Keep converted WAV & transcript available for Replay while surfacing the routing error!
+                    phrase_res.playback_error = Some(message);
+                }
+                Ok(_) => {
+                    phrase_res.playback_error =
+                        Some("Unexpected IPC response to InjectAudioFile".into());
+                }
+                Err(err) => {
+                    phrase_res.playback_error = Some(err);
+                }
             }
         }
     }
@@ -632,8 +654,11 @@ fn is_handsfree_live_running(state: State<'_, LivePhraseState>) -> bool {
 #[tauri::command]
 async fn stop_handsfree_live_accent(state: State<'_, LivePhraseState>) -> Result<bool, String> {
     state.handsfree_stop.store(true, Ordering::SeqCst);
-    let _ = send_to_daemon(DaemonCommand::StopLiveStreamTap).await;
-    Ok(true)
+    match send_to_daemon(DaemonCommand::StopLiveStreamTap).await? {
+        DaemonResponse::Ok { .. } => Ok(true),
+        DaemonResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response to StopLiveStreamTap".into()),
+    }
 }
 
 #[tauri::command]
@@ -707,7 +732,7 @@ async fn start_handsfree_live_accent(
             };
 
         let mut active_gen = tap_gen;
-        let mut cumulative_backlog_sec = 0.0_f32;
+        let mut playback_drain_deadline = Instant::now();
         let mut pcm_16k_buf = Vec::with_capacity(2048);
 
         while !stop_flag.load(Ordering::Relaxed) {
@@ -716,15 +741,38 @@ async fn start_handsfree_live_accent(
                 Ok(DaemonResponse::LiveAudioChunk {
                     samples_48k,
                     generation,
-                }) => (samples_48k, generation),
+                    tap_active,
+                    dropped_blocks,
+                }) => (samples_48k, generation, tap_active, dropped_blocks),
                 _ => continue,
             };
-            let (samples_48k, cur_gen) = polled;
+            let (samples_48k, cur_gen, tap_active, dropped_blocks) = polled;
+            if !tap_active {
+                let _ = app.emit(
+                    "handsfree-live-error",
+                    "Live capture tap stopped by daemon.",
+                );
+                break;
+            }
+            if dropped_blocks > 0 {
+                let _ = app.emit(
+                    "handsfree-live-error",
+                    format!(
+                        "Overload: dropped {} captured 10 ms audio block(s) while inference was busy.",
+                        dropped_blocks
+                    ),
+                );
+            }
             if cur_gen != active_gen {
-                // Route/mute changed -> reset VAD & backlog so stale speech cannot bleed across mute!
+                // Route/mute changed -> reset VAD, input downsampler history & drain clock so zero stale audio bleeds!
                 active_gen = cur_gen;
                 vad.reset();
-                cumulative_backlog_sec = 0.0;
+                if let Ok(fresh_ds) =
+                    StreamingSincResampler::new(CANONICAL_SAMPLE_RATE, ASR_SAMPLE_RATE, 1024)
+                {
+                    downsampler = fresh_ds;
+                }
+                playback_drain_deadline = Instant::now();
                 continue;
             }
             if samples_48k.is_empty() {
@@ -757,10 +805,15 @@ async fn start_handsfree_live_accent(
 
                 let route_v = route_to_virtual;
                 let preview_s = preview_on_speakers;
+                let sender_stop = Arc::clone(&stop_flag);
                 let sender_task = tokio::spawn(async move {
                     let mut preview_acc: Vec<f32> = Vec::new();
                     let mut first_err: Option<String> = None;
                     while let Some((pcm_24k, is_final)) = chunk_rx.recv().await {
+                        if sender_stop.load(Ordering::Relaxed) {
+                            preview_acc.clear();
+                            break;
+                        }
                         if preview_s {
                             preview_acc.extend_from_slice(&pcm_24k);
                         }
@@ -782,7 +835,7 @@ async fn start_handsfree_live_accent(
                             }
                         }
                     }
-                    if preview_s && !preview_acc.is_empty() {
+                    if preview_s && !preview_acc.is_empty() && !sender_stop.load(Ordering::Relaxed) {
                         let ts = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
@@ -827,9 +880,14 @@ async fn start_handsfree_live_accent(
                 let playback_error = sender_task.await.unwrap_or(None);
 
                 if let Ok(Ok(m)) = metrics_res {
-                    if !m.transcript.trim().is_empty() {
-                        let delta = (m.audio_duration_sec - clause_in_sec).max(-0.5);
-                        cumulative_backlog_sec = (cumulative_backlog_sec + delta).max(0.0);
+                    if !m.transcript.trim().is_empty() && !stop_flag.load(Ordering::Relaxed) {
+                        // Drain-aware backlog clock: accounts for silence/drain time between clauses
+                        let now = Instant::now();
+                        playback_drain_deadline = playback_drain_deadline.max(now)
+                            + Duration::from_secs_f32(m.audio_duration_sec.max(0.0));
+                        let queued_backlog_sec = playback_drain_deadline
+                            .saturating_duration_since(now)
+                            .as_secs_f32();
                         let _ = app.emit(
                             "handsfree-live-event",
                             HandsFreeClauseEvent {
@@ -843,8 +901,8 @@ async fn start_handsfree_live_accent(
                                 asr_ms: m.asr_ms,
                                 tts_first_chunk_ms: m.tts_first_chunk_ms,
                                 tts_total_ms: m.tts_total_ms,
-                                cumulative_backlog_sec,
-                                backlog_warning: cumulative_backlog_sec > 2.5,
+                                cumulative_backlog_sec: queued_backlog_sec,
+                                backlog_warning: queued_backlog_sec > 3.5,
                                 playback_error,
                             },
                         );

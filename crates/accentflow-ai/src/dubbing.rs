@@ -218,9 +218,9 @@ pub fn assemble_aligned_timeline_48k_with_video_end(
 
     let min_samples = (min_total_duration_sec.max(0.0) * sr).ceil() as usize;
     let max_speech_end = placed.iter().map(|(s, buf)| s + buf.len()).max().unwrap_or(0);
-    let target_len = max_speech_end
-        .max(min_samples)
-        .max(hard_video_end_samples.unwrap_or(0));
+    // Preserve audio-only min_samples, but for VideoRemux pad strictly to hard_video_end_samples
+    // (never let decoded AAC input padding exceed the video stream end and trigger a false overrun!).
+    let target_len = max_speech_end.max(hard_video_end_samples.unwrap_or(min_samples));
 
     let mut timeline = vec![0.0_f32; target_len];
     for (start, buf) in placed {
@@ -689,6 +689,111 @@ mod tests {
                     );
                 }
             }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_ffmpeg_aac_source_mp4_exports_cleanly_with_decoded_duration_and_rejects_real_overrun() {
+        if Command::new("ffmpeg").arg("-version").output().is_err()
+            || Command::new("ffprobe").arg("-version").output().is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("accentflow-aac-remux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for ms in [1000usize, 1200, 2000, 5000] {
+            let dur_sec = ms as f64 / 1000.0;
+            let video = dir.join(format!("v{ms}.mp4"));
+            let gen = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c=black:s=160x90:r=25:d={dur_sec:.3}"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency=440:sample_rate=48000:duration={dur_sec:.3}"),
+                    "-c:v",
+                    "mpeg4",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    &video.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            assert!(gen.status.success(), "ffmpeg AAC test video gen failed for {ms}ms");
+
+            let timing = probe_video_stream_timing(&video).unwrap();
+            let decoded_audio_dur = crate::media::load_media_as_16k_mono(&video)
+                .unwrap()
+                .duration_sec;
+
+            // 1. Studio case: 0.5s speech with decoded AAC duration (> video duration due to AAC priming)
+            let seg = RawSynthesizedSegment {
+                id: 1,
+                target_start_sec: 0.0,
+                target_end_sec: 0.5,
+                normalized_text: "tone".into(),
+                pcm_24k: vec![0.1_f32; 12_000],
+            };
+            let (pcm, reports) = assemble_aligned_timeline_48k_with_video_end(
+                &[seg],
+                decoded_audio_dur,
+                Some(timing.end_samples_48k),
+            )
+            .unwrap();
+            assert_eq!(pcm.len(), timing.end_samples_48k);
+            let out_ok = dir.join(format!("out-{ms}-studio.mp4"));
+            let prev = dir.join(format!("prev-{ms}.wav"));
+            export_dubbed_output(
+                DubExportFormat::VideoRemux,
+                &pcm,
+                &out_ok,
+                &prev,
+                Some(&video),
+                &reports,
+                VideoOverrunPolicy::Reject,
+            )
+            .unwrap_or_else(|e| panic!("AAC Studio case {ms}ms MUST export cleanly: {e}"));
+
+            // 2. Genuine 2-sample speech overrun MUST still be rejected strictly!
+            let over_len_24k = timing.end_samples_48k / 2 + 1; // +2 samples at 48 kHz
+            let over_seg = RawSynthesizedSegment {
+                id: 1,
+                target_start_sec: 0.0,
+                target_end_sec: over_len_24k as f32 / 24_000.0,
+                normalized_text: "long".into(),
+                pcm_24k: vec![0.1_f32; over_len_24k],
+            };
+            let (over_pcm, over_reports) = assemble_aligned_timeline_48k_with_video_end(
+                &[over_seg],
+                decoded_audio_dur,
+                Some(timing.end_samples_48k),
+            )
+            .unwrap();
+            let over_res = export_dubbed_output(
+                DubExportFormat::VideoRemux,
+                &over_pcm,
+                &dir.join(format!("out-{ms}-over.mp4")),
+                &prev,
+                Some(&video),
+                &over_reports,
+                VideoOverrunPolicy::Reject,
+            );
+            assert!(
+                matches!(over_res, Err(DubbingError::VideoOverrun { .. })),
+                "Genuine speech overrun on AAC {ms}ms MUST be rejected, got {over_res:?}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
