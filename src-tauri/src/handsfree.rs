@@ -116,6 +116,11 @@ pub struct HandsFreeStartConfig {
     pub route_to_virtual: bool,
     pub preview_on_speakers: bool,
     pub poll_interval: Duration,
+    /// Maximum consecutive `PollLiveStreamAudio` errors before aborting capture and reconciling Stop.
+    pub poll_max_consecutive_failures: usize,
+    /// Maximum continuous outage duration across `PollLiveStreamAudio` errors (guards against slow
+    /// multi-second IPC read timeouts taking too long to hit `poll_max_consecutive_failures`).
+    pub poll_max_outage_duration: Duration,
     pub mimi_batch_frames: usize,
     pub clause_queue_capacity: usize,
 }
@@ -133,6 +138,8 @@ impl HandsFreeStartConfig {
             route_to_virtual,
             preview_on_speakers,
             poll_interval: Duration::from_millis(32),
+            poll_max_consecutive_failures: 5,
+            poll_max_outage_duration: Duration::from_secs(4),
             mimi_batch_frames: 4,
             clause_queue_capacity: 8,
         }
@@ -672,6 +679,8 @@ async fn run_session_worker<B, S, C, V>(
     // Capture + downsampling + VAD polling loop
     let mut active_gen = initial_gen;
     let mut pcm_16k_buf = Vec::with_capacity(2048);
+    let mut poll_failure_count: usize = 0;
+    let mut poll_outage_started: Option<Instant> = None;
 
     while !external_stop.load(Ordering::Acquire) && !worker_abort.load(Ordering::Acquire) {
         tokio::time::sleep(config.poll_interval).await;
@@ -679,9 +688,37 @@ async fn run_session_worker<B, S, C, V>(
             break;
         }
 
+        let attempt_started = Instant::now();
         let polled = match backend.poll_audio().await {
-            Ok(p) => p,
-            Err(_) => continue,
+            Ok(p) => {
+                poll_failure_count = 0;
+                poll_outage_started = None;
+                p
+            }
+            Err(err) => {
+                if external_stop.load(Ordering::Acquire) || worker_abort.load(Ordering::Acquire) {
+                    break;
+                }
+                poll_failure_count += 1;
+                let started = *poll_outage_started.get_or_insert(attempt_started);
+                let elapsed = started.elapsed();
+                if poll_failure_count == 1 {
+                    sink.emit(HandsFreeEvent::Warning(format!(
+                        "Audio daemon connection interrupted ({err}). Retrying live capture poll..."
+                    )));
+                }
+                if poll_failure_count >= config.poll_max_consecutive_failures.max(1)
+                    || elapsed >= config.poll_max_outage_duration
+                {
+                    sink.emit(HandsFreeEvent::Error(format!(
+                        "Stopped Hands-Free streaming: audio daemon capture poll failed {} consecutive time(s) over {:.1}s ({err}).",
+                        poll_failure_count,
+                        elapsed.as_secs_f32()
+                    )));
+                    break;
+                }
+                continue;
+            }
         };
 
         if !polled.tap_active {
@@ -839,16 +876,24 @@ mod tests {
         LostReplyAfterStop,
     }
 
+    enum PollScriptItem {
+        Ok(PollAudioResult),
+        Err { msg: String, delay: Duration },
+    }
+
     struct MockBackend {
         tap_active: AtomicBool,
         flush_confirmed: AtomicBool,
         generation: AtomicU64,
-        polls: Mutex<VecDeque<PollAudioResult>>,
+        polls: Mutex<VecDeque<PollScriptItem>>,
+        default_poll_err: Mutex<Option<(String, Duration)>>,
+        fail_status_queries: AtomicBool,
         pushed_pcm: Mutex<Vec<(u64, Vec<f32>)>>,
         local_previews: Mutex<Vec<Vec<f32>>>,
         start_calls: AtomicUsize,
         stop_calls: AtomicUsize,
         status_calls: AtomicUsize,
+        poll_calls: AtomicUsize,
         stop_faults: Mutex<VecDeque<StopFaultMode>>,
         last_allow_when_muted: Mutex<Option<bool>>,
     }
@@ -860,18 +905,32 @@ mod tests {
                 flush_confirmed: AtomicBool::new(true),
                 generation: AtomicU64::new(initial_gen),
                 polls: Mutex::new(VecDeque::new()),
+                default_poll_err: Mutex::new(None),
+                fail_status_queries: AtomicBool::new(false),
                 pushed_pcm: Mutex::new(Vec::new()),
                 local_previews: Mutex::new(Vec::new()),
                 start_calls: AtomicUsize::new(0),
                 stop_calls: AtomicUsize::new(0),
                 status_calls: AtomicUsize::new(0),
+                poll_calls: AtomicUsize::new(0),
                 stop_faults: Mutex::new(VecDeque::new()),
                 last_allow_when_muted: Mutex::new(None),
             }
         }
 
         fn enqueue_poll(&self, res: PollAudioResult) {
-            self.polls.lock().unwrap().push_back(res);
+            self.polls.lock().unwrap().push_back(PollScriptItem::Ok(res));
+        }
+
+        fn enqueue_poll_err(&self, msg: impl Into<String>, delay: Duration) {
+            self.polls.lock().unwrap().push_back(PollScriptItem::Err {
+                msg: msg.into(),
+                delay,
+            });
+        }
+
+        fn set_default_poll_err(&self, err: Option<(String, Duration)>) {
+            *self.default_poll_err.lock().unwrap() = err;
         }
 
         fn enqueue_stop_fault(&self, mode: StopFaultMode) {
@@ -925,6 +984,9 @@ mod tests {
         fn query_tap_status(&self) -> BoxFuture<'_, Result<TapStatus, String>> {
             Box::pin(async move {
                 self.status_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_status_queries.load(Ordering::Acquire) {
+                    return Err("simulated pipe unreachable on status query".into());
+                }
                 Ok(TapStatus {
                     tap_active: self.tap_active.load(Ordering::Acquire),
                     generation: self.generation.load(Ordering::Acquire),
@@ -935,8 +997,24 @@ mod tests {
 
         fn poll_audio(&self) -> BoxFuture<'_, Result<PollAudioResult, String>> {
             Box::pin(async move {
-                if let Some(p) = self.polls.lock().unwrap().pop_front() {
-                    return Ok(p);
+                self.poll_calls.fetch_add(1, Ordering::SeqCst);
+                let next = self.polls.lock().unwrap().pop_front();
+                match next {
+                    Some(PollScriptItem::Ok(p)) => return Ok(p),
+                    Some(PollScriptItem::Err { msg, delay }) => {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        return Err(msg);
+                    }
+                    None => {}
+                }
+                let default_err = self.default_poll_err.lock().unwrap().clone();
+                if let Some((msg, delay)) = default_err {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    return Err(msg);
                 }
                 Ok(PollAudioResult {
                     samples_48k: Vec::new(),
@@ -1098,6 +1176,8 @@ mod tests {
             route_to_virtual,
             preview_on_speakers,
             poll_interval: Duration::from_millis(5),
+            poll_max_consecutive_failures: 4,
+            poll_max_outage_duration: Duration::from_secs(2),
             mimi_batch_frames: 4,
             clause_queue_capacity: 8,
         }
@@ -2124,5 +2204,240 @@ mod tests {
             .stop(Arc::clone(&backend), Arc::clone(&sink))
             .await
             .unwrap();
+    }
+
+    /// Round 17 (transient disconnect followed by recovery):
+    /// Two consecutive poll failures emit a single Warning, then a healthy poll resets the
+    /// failure budget and converts subsequent speech cleanly without stopping.
+    #[tokio::test]
+    async fn poll_transient_disconnect_warns_once_recovers_and_continues_streaming() {
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let converter = Arc::new(ControllableConverter::instant());
+        let (vad, _, _) = RecordingVad::new(true);
+
+        backend.enqueue_poll_err("transient pipe busy", Duration::ZERO);
+        backend.enqueue_poll_err("transient pipe busy", Duration::ZERO);
+        backend.enqueue_poll(PollAudioResult {
+            samples_48k: vec![0.5_f32; RNNOISE_FRAME_SIZE * 10],
+            generation: 1,
+            tap_active: true,
+            dropped_blocks: 0,
+        });
+
+        controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        assert_eq!(
+            controller.current_state(),
+            HandsFreeLifecycleState::Running,
+            "transient disconnect within retry budget must recover and stay Running"
+        );
+        let events = sink.snapshot();
+        let warn_count = events
+            .iter()
+            .filter(|e| matches!(e, HandsFreeEvent::Warning(m) if m.contains("interrupted")))
+            .count();
+        assert_eq!(
+            warn_count, 1,
+            "transient 2-tick outage should warn once, got {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, HandsFreeEvent::Error(_))),
+            "transient disconnect must NOT emit fatal Error: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HandsFreeEvent::Clause(c) if c.clause_id == 1)),
+            "speech after transient recovery must convert cleanly: {events:?}"
+        );
+
+        controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+    }
+
+    /// Round 17 (persistent outage where status query also fails -> StopUnconfirmed):
+    /// When the daemon pipe disappears persistently and both `stop_tap` and `query_tap_status`
+    /// fail, the worker warns, aborts with an explicit error, enters `StopUnconfirmed`,
+    /// blocks restart, and recovers once daemon returns and Retry Stop runs.
+    #[tokio::test]
+    async fn poll_persistent_outage_with_failed_status_check_enters_stop_unconfirmed() {
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let converter = Arc::new(ControllableConverter::instant());
+        let (vad, _, _) = RecordingVad::new(false);
+
+        backend.set_default_poll_err(Some((
+            "Daemon pipe unreachable".into(),
+            Duration::ZERO,
+        )));
+        backend.enqueue_stop_fault(StopFaultMode::FailBeforeDelivery);
+        backend.fail_status_queries.store(true, Ordering::SeqCst);
+
+        controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        assert_eq!(
+            controller.current_state(),
+            HandsFreeLifecycleState::StopUnconfirmed,
+            "persistent poll outage with failed stop/status check MUST enter StopUnconfirmed"
+        );
+        let events = sink.snapshot();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HandsFreeEvent::Warning(m) if m.contains("interrupted"))),
+            "expected initial interruption Warning, got {events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, HandsFreeEvent::Error(m) if m.contains("capture poll failed"))
+            ),
+            "expected explicit poll-failure Error, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, HandsFreeEvent::State(HandsFreeLifecycleState::Idle))),
+            "MUST NOT emit Idle while daemon status is unconfirmed: {events:?}"
+        );
+
+        // Daemon comes back online -> Retry Stop reconciles to Idle!
+        backend.set_default_poll_err(None);
+        backend.fail_status_queries.store(false, Ordering::SeqCst);
+        let st = controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+        assert_eq!(st, HandsFreeLifecycleState::Idle);
+    }
+
+    /// Round 17 (user Stop during poll retries):
+    /// When the user clicks Stop while the poll loop is retrying a transient outage,
+    /// the worker stops promptly without emitting a spurious fatal poll-outage error.
+    #[tokio::test]
+    async fn user_stop_during_poll_retries_reconciles_cleanly_without_spurious_outage_error() {
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let converter = Arc::new(ControllableConverter::instant());
+        let (vad, _, _) = RecordingVad::new(false);
+
+        // First poll fails fast (emits warning); second poll is slow (60 ms) so user Stop lands mid-retry
+        backend.enqueue_poll_err("transient pipe disconnect", Duration::ZERO);
+        backend.enqueue_poll_err("slow retry", Duration::from_millis(60));
+
+        let mut cfg = fast_config(true, false);
+        cfg.poll_max_consecutive_failures = 5;
+        cfg.poll_max_outage_duration = Duration::from_secs(3);
+
+        controller
+            .start(
+                cfg,
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        // Wait until first poll failure emits its warning and worker enters second retry
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(controller.current_state(), HandsFreeLifecycleState::Running);
+
+        let st = controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+        assert_eq!(st, HandsFreeLifecycleState::Idle);
+
+        let events = sink.snapshot();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HandsFreeEvent::Warning(m) if m.contains("interrupted"))),
+            "expected interruption Warning before user Stop, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, HandsFreeEvent::Error(m) if m.contains("capture poll failed"))),
+            "user Stop during retries must NOT emit a spurious fatal poll-outage Error: {events:?}"
+        );
+    }
+
+    /// Round 17 (elapsed-time retry budget for slow IPC read timeouts):
+    /// Even if `poll_max_consecutive_failures` is high (10), slow timeouts that exceed
+    /// `poll_max_outage_duration` abort promptly based on elapsed time rather than waiting for 10x timeouts.
+    #[tokio::test]
+    async fn poll_elapsed_time_budget_aborts_after_slow_timeouts_before_count_limit() {
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let converter = Arc::new(ControllableConverter::instant());
+        let (vad, _, _) = RecordingVad::new(false);
+
+        backend.set_default_poll_err(Some((
+            "Daemon IPC timeout".into(),
+            Duration::from_millis(35),
+        )));
+
+        let mut cfg = fast_config(true, false);
+        cfg.poll_max_consecutive_failures = 10;
+        cfg.poll_max_outage_duration = Duration::from_millis(60);
+
+        controller
+            .start(
+                cfg,
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        assert_eq!(
+            controller.current_state(),
+            HandsFreeLifecycleState::Idle,
+            "elapsed-time outage budget must abort slow IPC timeouts promptly"
+        );
+        let polls = backend.poll_calls.load(Ordering::SeqCst);
+        assert!(
+            polls <= 3,
+            "expected elapsed-time budget to abort in <= 3 slow timeouts (well below count limit 10), got {polls}"
+        );
     }
 }

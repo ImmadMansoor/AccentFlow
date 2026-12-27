@@ -339,7 +339,8 @@ export const LivePhraseView: React.FC<Props> = ({
         const confirmed = await daemonApi.getHandsFreeLiveState();
         setHandsFreeState(confirmed);
       } catch {
-        setHandsFreeState("idle");
+        // Never assume Idle without backend confirmation; keep Retry Stop available to reconcile.
+        setHandsFreeState("stop_unconfirmed");
       }
     }
   };
