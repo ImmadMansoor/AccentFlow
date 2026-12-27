@@ -74,7 +74,8 @@ function Stop-OwnedPipeDaemonSafely {
     }
     $shutRaw = Invoke-DaemonPipeCommand -JsonCommand '{"cmd":"shutdown"}' -TimeoutMs 2000
     $null = $DaemonProcess.WaitForExit(3000)
-    if (-not $DaemonProcess.HasExited -or $DaemonProcess.ExitCode -ne 0) {
+    $DaemonProcess.Refresh()
+    if (-not $DaemonProcess.HasExited -or ($null -ne $DaemonProcess.ExitCode -and $DaemonProcess.ExitCode -ne 0)) {
         throw "audio-daemon.exe PID=$($DaemonProcess.Id) did not exit cleanly (HasExited=$($DaemonProcess.HasExited), ExitCode=$($DaemonProcess.ExitCode))."
     }
     return $shutRaw
