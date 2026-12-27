@@ -40,10 +40,28 @@ pub trait HandsFreeEventSink: Send + Sync + 'static {
     fn emit(&self, event: HandsFreeEvent);
 }
 
+/// Authoritative daemon tap & flush state returned by `GetLiveTapStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapStatus {
+    pub tap_active: bool,
+    pub generation: u64,
+    pub flush_confirmed: bool,
+}
+
+/// Structured conversion error separating fatal engine unavailability from recoverable clause skips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClauseConvertError {
+    /// Warm AI engine is unloaded or required models are unavailable -> stop streaming cleanly.
+    EngineUnavailable(String),
+    /// Recoverable per-clause ASR/TTS failure -> warn with clause ID, skip without auto-replay.
+    ClauseFailed(String),
+}
+
 /// Backend IPC abstraction (production Named Pipe daemon or in-process test harness).
 pub trait HandsFreeBackend: Send + Sync + 'static {
     fn start_tap(&self, allow_when_muted: bool) -> BoxFuture<'_, Result<u64, String>>;
     fn stop_tap(&self) -> BoxFuture<'_, Result<(), String>>;
+    fn query_tap_status(&self) -> BoxFuture<'_, Result<TapStatus, String>>;
     fn poll_audio(&self) -> BoxFuture<'_, Result<PollAudioResult, String>>;
     fn push_converted_pcm(
         &self,
@@ -80,7 +98,7 @@ pub trait HandsFreeConverter: Send + Sync + 'static {
         glossary: &[(String, String)],
         mimi_batch_frames: usize,
         on_chunk: &mut (dyn FnMut(&[f32]) + Send),
-    ) -> Result<StreamingPhraseMetrics, String>;
+    ) -> Result<StreamingPhraseMetrics, ClauseConvertError>;
 }
 
 /// Downsampler factory so tests can deterministically inject resampler reset failures.
@@ -198,9 +216,16 @@ impl HandsFreeController {
 
         let _op = self.op_lock.lock().await;
 
-        // If a previous worker self-exited without an explicit stop(), await its join handle cleanly.
+        // Block restart if the previous session's daemon stop/flush has not been confirmed yet!
+        // If a previous worker self-exited cleanly without an explicit stop(), await its handle.
         let leftover_join = {
             let mut guard = self.inner.lock().unwrap();
+            if guard.state == HandsFreeLifecycleState::StopUnconfirmed {
+                return Err(
+                    "Local conversion stopped. Cable status unconfirmed. Click Retry Stop to reconcile the virtual cable before starting a new session."
+                        .into(),
+                );
+            }
             if guard.state == HandsFreeLifecycleState::Running {
                 return Ok(HandsFreeLifecycleState::Running);
             }
@@ -208,6 +233,13 @@ impl HandsFreeController {
         };
         if let Some(handle) = leftover_join {
             let _ = handle.await;
+            // Re-check after awaiting self-exit in case self-exit cleanup entered StopUnconfirmed!
+            if self.inner.lock().unwrap().state == HandsFreeLifecycleState::StopUnconfirmed {
+                return Err(
+                    "Local conversion stopped. Cable status unconfirmed. Click Retry Stop to reconcile the virtual cable before starting a new session."
+                        .into(),
+                );
+            }
         }
 
         let session_id = {
@@ -286,8 +318,9 @@ impl HandsFreeController {
     {
         let _op = self.op_lock.lock().await;
 
-        let (session_id, stop_flag, join_opt, was_idle) = {
+        let (session_id, stop_flag, join_opt, was_idle, was_unconfirmed) = {
             let mut guard = self.inner.lock().unwrap();
+            let was_unconfirmed = guard.state == HandsFreeLifecycleState::StopUnconfirmed;
             let was_idle =
                 guard.state == HandsFreeLifecycleState::Idle && guard.active_join.is_none();
             let sid = guard.active_session_id;
@@ -296,7 +329,7 @@ impl HandsFreeController {
             if !was_idle {
                 guard.state = HandsFreeLifecycleState::Stopping;
             }
-            (sid, flag, join, was_idle)
+            (sid, flag, join, was_idle, was_unconfirmed)
         };
 
         if was_idle {
@@ -306,27 +339,44 @@ impl HandsFreeController {
 
         sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Stopping));
 
-        // Signal worker cancellation and immediately invalidate/flush the daemon tap so the
-        // receiver goes silent without waiting for in-flight synthesis to finish.
+        // Signal worker cancellation immediately so local conversion stops regardless of IPC faults.
         if let Some(flag) = stop_flag {
             flag.store(true, Ordering::SeqCst);
         }
-        let daemon_stop_res = backend.stop_tap().await;
 
-        // Wait for the worker (capture + inference tasks) to finish completely before declaring Idle.
+        // Reconcile daemon tap deactivation & renderer flush acknowledgement.
+        let reconcile_res = reconcile_stop_tap(&*backend, was_unconfirmed).await;
+
+        // Wait for the local worker (capture + inference tasks) to finish completely before publishing state.
         if let Some(handle) = join_opt {
             let _ = handle.await;
         }
 
-        {
-            let mut guard = self.inner.lock().unwrap();
-            if guard.active_session_id == session_id {
-                guard.state = HandsFreeLifecycleState::Idle;
+        match reconcile_res {
+            Ok(()) => {
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    if guard.active_session_id == session_id {
+                        guard.state = HandsFreeLifecycleState::Idle;
+                    }
+                }
+                sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
+                Ok(HandsFreeLifecycleState::Idle)
+            }
+            Err(err_msg) => {
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    if guard.active_session_id == session_id {
+                        guard.state = HandsFreeLifecycleState::StopUnconfirmed;
+                    }
+                }
+                sink.emit(HandsFreeEvent::State(
+                    HandsFreeLifecycleState::StopUnconfirmed,
+                ));
+                sink.emit(HandsFreeEvent::Error(err_msg.clone()));
+                Err(err_msg)
             }
         }
-        sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
-
-        daemon_stop_res.map(|()| HandsFreeLifecycleState::Idle)
     }
 
     fn rollback_failed_start<S: HandsFreeEventSink>(&self, session_id: u64, sink: &S) {
@@ -347,6 +397,48 @@ impl Default for HandsFreeController {
     }
 }
 
+/// Reconcile daemon live-tap shutdown & renderer flush confirmation:
+/// - If retrying an unconfirmed stop, queries daemon status first so an already-silent daemon
+///   reconciles cleanly to `Idle` without restarting capture.
+/// - Calls `stop_tap()`. On error, queries `query_tap_status()` to distinguish a lost IPC reply
+///   (daemon actually deactivated tap & confirmed flush -> `Ok(())`) from a genuine failure
+///   before delivery or unconfirmed flush (`Err("Local conversion stopped. Cable status unconfirmed...")`).
+async fn reconcile_stop_tap<B: HandsFreeBackend>(
+    backend: &B,
+    check_status_first: bool,
+) -> Result<(), String> {
+    if check_status_first {
+        if let Ok(st) = backend.query_tap_status().await {
+            if !st.tap_active && st.flush_confirmed {
+                return Ok(());
+            }
+        }
+    }
+
+    match backend.stop_tap().await {
+        Ok(()) => Ok(()),
+        Err(stop_err) => {
+            // Check whether the daemon actually processed Stop and only the reply was lost.
+            match backend.query_tap_status().await {
+                Ok(st) if !st.tap_active && st.flush_confirmed => Ok(()),
+                Ok(st) => Err(format!(
+                    "Local conversion stopped. Cable status unconfirmed ({stop_err}; daemon reports tap_active={}, flush_confirmed={}). Click Retry Stop to confirm the cable is silent.",
+                    st.tap_active, st.flush_confirmed
+                )),
+                Err(status_err) => Err(format!(
+                    "Local conversion stopped. Cable status unconfirmed ({stop_err}; status check failed: {status_err}). Click Retry Stop to confirm the cable is silent."
+                )),
+            }
+        }
+    }
+}
+
+enum ChunkMsg {
+    Pcm(Vec<f32>),
+    Finish,
+    Abort,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_worker<B, S, C, V>(
     session_id: u64,
@@ -358,7 +450,7 @@ async fn run_session_worker<B, S, C, V>(
     mut vad: V,
     mut downsampler: StreamingSincResampler,
     downsampler_factory: DownsamplerFactory,
-    stop_flag: Arc<AtomicBool>,
+    external_stop: Arc<AtomicBool>,
     latest_gen: Arc<AtomicU64>,
     inner: Arc<Mutex<SessionInner>>,
 ) where
@@ -369,13 +461,17 @@ async fn run_session_worker<B, S, C, V>(
 {
     let (clause_tx, mut clause_rx) =
         mpsc::channel::<QueuedClause>(config.clause_queue_capacity.max(1));
+    // Internal fatal abort flag set when capture or inference hits a non-recoverable error
+    // (distinct from `external_stop` so self-exit cleanup still runs and reconciles daemon stop!).
+    let worker_abort = Arc::new(AtomicBool::new(false));
 
     // Decoupled inference + streaming playback task: runs concurrently with capture polling so
     // slow clauses do not starve `PollLiveStreamAudio`.
     let inf_backend = Arc::clone(&backend);
     let inf_sink = Arc::clone(&sink);
     let inf_converter = Arc::clone(&converter);
-    let inf_stop = Arc::clone(&stop_flag);
+    let inf_ext_stop = Arc::clone(&external_stop);
+    let inf_abort = Arc::clone(&worker_abort);
     let inf_latest_gen = Arc::clone(&latest_gen);
     let inf_voice = config.voice_id.clone();
     let inf_glossary = config.glossary.clone();
@@ -388,7 +484,7 @@ async fn run_session_worker<B, S, C, V>(
         let mut playback_drain_deadline = Instant::now();
 
         while let Some(job) = clause_rx.recv().await {
-            if inf_stop.load(Ordering::Acquire) {
+            if inf_ext_stop.load(Ordering::Acquire) || inf_abort.load(Ordering::Acquire) {
                 break;
             }
             let current_gen = inf_latest_gen.load(Ordering::Acquire);
@@ -402,45 +498,78 @@ async fn run_session_worker<B, S, C, V>(
             }
 
             let clause = job.clause;
+            let clause_id = clause.clause_id;
             let clause_gen = job.generation;
             let clause_in_sec = clause.samples_16k.len() as f32 / ASR_SAMPLE_RATE as f32;
             let samples_16k = clause.samples_16k;
 
-            let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<(Vec<f32>, bool)>();
+            let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<ChunkMsg>();
             let sender_backend = Arc::clone(&inf_backend);
-            let sender_stop = Arc::clone(&inf_stop);
+            let sender_ext_stop = Arc::clone(&inf_ext_stop);
+            let sender_abort = Arc::clone(&inf_abort);
             let sender_latest_gen = Arc::clone(&inf_latest_gen);
 
             let sender_task = tokio::spawn(async move {
                 let mut preview_acc: Vec<f32> = Vec::new();
                 let mut first_err: Option<String> = None;
-                while let Some((pcm_24k, is_final)) = chunk_rx.recv().await {
-                    if sender_stop.load(Ordering::Acquire)
+                let mut aborted = false;
+                let mut emitted_any_virtual = false;
+                while let Some(msg) = chunk_rx.recv().await {
+                    if sender_ext_stop.load(Ordering::Acquire)
+                        || sender_abort.load(Ordering::Acquire)
                         || sender_latest_gen.load(Ordering::Acquire) != clause_gen
                     {
                         preview_acc.clear();
+                        aborted = true;
                         break;
                     }
-                    if inf_preview_s {
-                        preview_acc.extend_from_slice(&pcm_24k);
-                    }
-                    if inf_route_v && first_err.is_none() {
-                        if let Err(e) = sender_backend
-                            .push_converted_pcm(
-                                clause_gen,
-                                POCKET_TTS_SAMPLE_RATE,
-                                pcm_24k,
-                                is_final,
-                            )
-                            .await
-                        {
-                            first_err = Some(e);
+                    match msg {
+                        ChunkMsg::Pcm(pcm_24k) => {
+                            if inf_preview_s {
+                                preview_acc.extend_from_slice(&pcm_24k);
+                            }
+                            if inf_route_v && first_err.is_none() {
+                                emitted_any_virtual = true;
+                                if let Err(e) = sender_backend
+                                    .push_converted_pcm(
+                                        clause_gen,
+                                        POCKET_TTS_SAMPLE_RATE,
+                                        pcm_24k,
+                                        false,
+                                    )
+                                    .await
+                                {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                        ChunkMsg::Finish => {
+                            if inf_route_v && emitted_any_virtual && first_err.is_none() {
+                                if let Err(e) = sender_backend
+                                    .push_converted_pcm(
+                                        clause_gen,
+                                        POCKET_TTS_SAMPLE_RATE,
+                                        Vec::new(),
+                                        true,
+                                    )
+                                    .await
+                                {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                        ChunkMsg::Abort => {
+                            preview_acc.clear();
+                            aborted = true;
+                            break;
                         }
                     }
                 }
-                if inf_preview_s
+                if !aborted
+                    && inf_preview_s
                     && !preview_acc.is_empty()
-                    && !sender_stop.load(Ordering::Acquire)
+                    && !sender_ext_stop.load(Ordering::Acquire)
+                    && !sender_abort.load(Ordering::Acquire)
                     && sender_latest_gen.load(Ordering::Acquire) == clause_gen
                 {
                     if let Err(e) = sender_backend.play_local_preview(preview_acc).await {
@@ -457,7 +586,7 @@ async fn run_session_worker<B, S, C, V>(
             let gl = inf_glossary.clone();
             let metrics_res = tokio::task::spawn_blocking(move || {
                 let mut cb = |pcm_24k: &[f32]| {
-                    let _ = chunk_tx.send((pcm_24k.to_vec(), false));
+                    let _ = chunk_tx.send(ChunkMsg::Pcm(pcm_24k.to_vec()));
                 };
                 let res = conv.convert_clause_streaming(
                     &samples_16k,
@@ -466,7 +595,14 @@ async fn run_session_worker<B, S, C, V>(
                     inf_mimi_batch,
                     &mut cb,
                 );
-                let _ = chunk_tx.send((Vec::new(), true));
+                match &res {
+                    Ok(_) => {
+                        let _ = chunk_tx.send(ChunkMsg::Finish);
+                    }
+                    Err(_) => {
+                        let _ = chunk_tx.send(ChunkMsg::Abort);
+                    }
+                }
                 res
             })
             .await
@@ -474,35 +610,60 @@ async fn run_session_worker<B, S, C, V>(
 
             let playback_error = sender_task.await.unwrap_or(None);
 
-            if inf_stop.load(Ordering::Acquire)
+            if inf_ext_stop.load(Ordering::Acquire)
                 || inf_latest_gen.load(Ordering::Acquire) != clause_gen
             {
                 continue;
             }
 
-            if let Ok(Ok(m)) = metrics_res {
-                if !m.transcript.trim().is_empty() {
-                    let now = Instant::now();
-                    playback_drain_deadline = playback_drain_deadline.max(now)
-                        + Duration::from_secs_f32(m.audio_duration_sec.max(0.0));
-                    let queued_backlog_sec = playback_drain_deadline
-                        .saturating_duration_since(now)
-                        .as_secs_f32();
-                    inf_sink.emit(HandsFreeEvent::Clause(HandsFreeClauseEvent {
-                        clause_id: clause.clause_id,
-                        transcript: m.transcript,
-                        normalized_text: m.normalized_text,
-                        voice_id: m.voice_id,
-                        split_reason: format!("{:?}", clause.reason),
-                        input_duration_sec: clause_in_sec,
-                        output_duration_sec: m.audio_duration_sec,
-                        asr_ms: m.asr_ms,
-                        tts_first_chunk_ms: m.tts_first_chunk_ms,
-                        tts_total_ms: m.tts_total_ms,
-                        cumulative_backlog_sec: queued_backlog_sec,
-                        backlog_warning: queued_backlog_sec > 3.5,
-                        playback_error,
-                    }));
+            match metrics_res {
+                Ok(Ok(m)) => {
+                    if !m.transcript.trim().is_empty() {
+                        let now = Instant::now();
+                        playback_drain_deadline = playback_drain_deadline.max(now)
+                            + Duration::from_secs_f32(m.audio_duration_sec.max(0.0));
+                        let queued_backlog_sec = playback_drain_deadline
+                            .saturating_duration_since(now)
+                            .as_secs_f32();
+                        inf_sink.emit(HandsFreeEvent::Clause(HandsFreeClauseEvent {
+                            clause_id,
+                            transcript: m.transcript,
+                            normalized_text: m.normalized_text,
+                            voice_id: m.voice_id,
+                            split_reason: format!("{:?}", clause.reason),
+                            input_duration_sec: clause_in_sec,
+                            output_duration_sec: m.audio_duration_sec,
+                            asr_ms: m.asr_ms,
+                            tts_first_chunk_ms: m.tts_first_chunk_ms,
+                            tts_total_ms: m.tts_total_ms,
+                            cumulative_backlog_sec: queued_backlog_sec,
+                            backlog_warning: queued_backlog_sec > 3.5,
+                            playback_error,
+                        }));
+                    }
+                }
+                Ok(Err(ClauseConvertError::EngineUnavailable(reason))) => {
+                    // Fatal: engine is unloaded / unavailable -> report affected clause and stop cleanly.
+                    inf_sink.emit(HandsFreeEvent::Error(format!(
+                        "Stopped Hands-Free streaming: clause #{clause_id} failed because the live engine is unavailable ({reason})."
+                    )));
+                    inf_abort.store(true, Ordering::SeqCst);
+                    break;
+                }
+                Ok(Err(ClauseConvertError::ClauseFailed(reason))) => {
+                    // Recoverable per-clause failure: warn with clause ID, NEVER auto-replay speech
+                    // that may have partially reached the listener, and keep streaming subsequent clauses.
+                    inf_sink.emit(HandsFreeEvent::Warning(format!(
+                        "Skipped clause #{clause_id} due to conversion error ({reason}). Streaming is still active; audio was not auto-replayed."
+                    )));
+                }
+                Err(join_err) => {
+                    // Conversion worker task panicked/cancelled unexpectedly -> stop cleanly.
+                    inf_sink.emit(HandsFreeEvent::Error(format!(
+                        "Stopped Hands-Free streaming: conversion task failed on clause #{clause_id} ({join_err})."
+                    )));
+                    inf_abort.store(true, Ordering::SeqCst);
+                    break;
                 }
             }
         }
@@ -512,9 +673,9 @@ async fn run_session_worker<B, S, C, V>(
     let mut active_gen = initial_gen;
     let mut pcm_16k_buf = Vec::with_capacity(2048);
 
-    while !stop_flag.load(Ordering::Acquire) {
+    while !external_stop.load(Ordering::Acquire) && !worker_abort.load(Ordering::Acquire) {
         tokio::time::sleep(config.poll_interval).await;
-        if stop_flag.load(Ordering::Acquire) {
+        if external_stop.load(Ordering::Acquire) || worker_abort.load(Ordering::Acquire) {
             break;
         }
 
@@ -524,7 +685,7 @@ async fn run_session_worker<B, S, C, V>(
         };
 
         if !polled.tap_active {
-            if !stop_flag.load(Ordering::Acquire) {
+            if !external_stop.load(Ordering::Acquire) && !worker_abort.load(Ordering::Acquire) {
                 sink.emit(HandsFreeEvent::Error(
                     "Live capture tap stopped by daemon.".into(),
                 ));
@@ -587,7 +748,7 @@ async fn run_session_worker<B, S, C, V>(
         };
 
         for clause in clauses {
-            if stop_flag.load(Ordering::Acquire) {
+            if external_stop.load(Ordering::Acquire) || worker_abort.load(Ordering::Acquire) {
                 break;
             }
             if clause_tx
@@ -611,19 +772,32 @@ async fn run_session_worker<B, S, C, V>(
 
     // Self-exit cleanup: ONLY runs if we were NOT stopped by an explicit `stop()` call AND this
     // session is still the active session (prevents stale cleanup from ever affecting a replacement).
-    if !stop_flag.load(Ordering::Acquire) {
+    // Crucially, checks & reconciles `stop_tap()` rather than ignoring failure!
+    if !external_stop.load(Ordering::Acquire) {
         let should_cleanup = {
             let guard = inner.lock().unwrap();
             guard.active_session_id == session_id
         };
         if should_cleanup {
-            let _ = backend.stop_tap().await;
+            let reconcile_res = reconcile_stop_tap(&*backend, false).await;
             let mut guard = inner.lock().unwrap();
             if guard.active_session_id == session_id {
-                guard.state = HandsFreeLifecycleState::Idle;
                 guard.active_stop_flag = None;
-                drop(guard);
-                sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
+                match reconcile_res {
+                    Ok(()) => {
+                        guard.state = HandsFreeLifecycleState::Idle;
+                        drop(guard);
+                        sink.emit(HandsFreeEvent::State(HandsFreeLifecycleState::Idle));
+                    }
+                    Err(err_msg) => {
+                        guard.state = HandsFreeLifecycleState::StopUnconfirmed;
+                        drop(guard);
+                        sink.emit(HandsFreeEvent::State(
+                            HandsFreeLifecycleState::StopUnconfirmed,
+                        ));
+                        sink.emit(HandsFreeEvent::Error(err_msg));
+                    }
+                }
             }
         }
     }
@@ -656,13 +830,26 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum StopFaultMode {
+        Normal,
+        /// IPC fails before reaching daemon: tap remains active!
+        FailBeforeDelivery,
+        /// Daemon deactivates tap & confirms flush, then reply is lost over IPC.
+        LostReplyAfterStop,
+    }
+
     struct MockBackend {
         tap_active: AtomicBool,
+        flush_confirmed: AtomicBool,
         generation: AtomicU64,
         polls: Mutex<VecDeque<PollAudioResult>>,
         pushed_pcm: Mutex<Vec<(u64, Vec<f32>)>>,
         local_previews: Mutex<Vec<Vec<f32>>>,
+        start_calls: AtomicUsize,
         stop_calls: AtomicUsize,
+        status_calls: AtomicUsize,
+        stop_faults: Mutex<VecDeque<StopFaultMode>>,
         last_allow_when_muted: Mutex<Option<bool>>,
     }
 
@@ -670,11 +857,15 @@ mod tests {
         fn new(initial_gen: u64) -> Self {
             Self {
                 tap_active: AtomicBool::new(false),
+                flush_confirmed: AtomicBool::new(true),
                 generation: AtomicU64::new(initial_gen),
                 polls: Mutex::new(VecDeque::new()),
                 pushed_pcm: Mutex::new(Vec::new()),
                 local_previews: Mutex::new(Vec::new()),
+                start_calls: AtomicUsize::new(0),
                 stop_calls: AtomicUsize::new(0),
+                status_calls: AtomicUsize::new(0),
+                stop_faults: Mutex::new(VecDeque::new()),
                 last_allow_when_muted: Mutex::new(None),
             }
         }
@@ -682,13 +873,19 @@ mod tests {
         fn enqueue_poll(&self, res: PollAudioResult) {
             self.polls.lock().unwrap().push_back(res);
         }
+
+        fn enqueue_stop_fault(&self, mode: StopFaultMode) {
+            self.stop_faults.lock().unwrap().push_back(mode);
+        }
     }
 
     impl HandsFreeBackend for MockBackend {
         fn start_tap(&self, allow_when_muted: bool) -> BoxFuture<'_, Result<u64, String>> {
             Box::pin(async move {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
                 *self.last_allow_when_muted.lock().unwrap() = Some(allow_when_muted);
                 self.tap_active.store(true, Ordering::SeqCst);
+                self.flush_confirmed.store(true, Ordering::SeqCst);
                 let g = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(g)
             })
@@ -697,9 +894,42 @@ mod tests {
         fn stop_tap(&self) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
                 self.stop_calls.fetch_add(1, Ordering::SeqCst);
-                self.tap_active.store(false, Ordering::SeqCst);
-                self.generation.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                let fault = self
+                    .stop_faults
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(StopFaultMode::Normal);
+                match fault {
+                    StopFaultMode::Normal => {
+                        self.tap_active.store(false, Ordering::SeqCst);
+                        self.flush_confirmed.store(true, Ordering::SeqCst);
+                        self.generation.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    StopFaultMode::FailBeforeDelivery => {
+                        // Tap stays active on daemon!
+                        Err("simulated pipe error before daemon delivery".into())
+                    }
+                    StopFaultMode::LostReplyAfterStop => {
+                        // Daemon actually deactivated tap & confirmed flush, but IPC reply was lost!
+                        self.tap_active.store(false, Ordering::SeqCst);
+                        self.flush_confirmed.store(true, Ordering::SeqCst);
+                        self.generation.fetch_add(1, Ordering::SeqCst);
+                        Err("simulated IPC timeout after daemon processed stop".into())
+                    }
+                }
+            })
+        }
+
+        fn query_tap_status(&self) -> BoxFuture<'_, Result<TapStatus, String>> {
+            Box::pin(async move {
+                self.status_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(TapStatus {
+                    tap_active: self.tap_active.load(Ordering::Acquire),
+                    generation: self.generation.load(Ordering::Acquire),
+                    flush_confirmed: self.flush_confirmed.load(Ordering::Acquire),
+                })
             })
         }
 
@@ -833,7 +1063,7 @@ mod tests {
             _glossary: &[(String, String)],
             _mimi_batch_frames: usize,
             on_chunk: &mut (dyn FnMut(&[f32]) + Send),
-        ) -> Result<StreamingPhraseMetrics, String> {
+        ) -> Result<StreamingPhraseMetrics, ClauseConvertError> {
             let idx = self.call_count.fetch_add(1, Ordering::SeqCst);
             if idx == 0 {
                 if let (Some(started), Some(release)) = (
@@ -1091,6 +1321,18 @@ mod tests {
 
             fn stop_tap(&self) -> BoxFuture<'_, Result<(), String>> {
                 Box::pin(async move { self.engine.stop_live_stream_tap().map_err(|e| e.to_string()) })
+            }
+
+            fn query_tap_status(&self) -> BoxFuture<'_, Result<TapStatus, String>> {
+                Box::pin(async move {
+                    let (tap_active, generation, flush_confirmed) =
+                        self.engine.get_live_tap_status();
+                    Ok(TapStatus {
+                        tap_active,
+                        generation,
+                        flush_confirmed,
+                    })
+                })
             }
 
             fn poll_audio(&self) -> BoxFuture<'_, Result<PollAudioResult, String>> {
@@ -1367,6 +1609,18 @@ mod tests {
                 })
             }
 
+            fn query_tap_status(&self) -> BoxFuture<'_, Result<TapStatus, String>> {
+                Box::pin(async move {
+                    let (tap_active, generation, flush_confirmed) =
+                        self.engine.get_live_tap_status();
+                    Ok(TapStatus {
+                        tap_active,
+                        generation,
+                        flush_confirmed,
+                    })
+                })
+            }
+
             fn poll_audio(&self) -> BoxFuture<'_, Result<PollAudioResult, String>> {
                 Box::pin(async move {
                     let (samples_48k, generation, tap_active, dropped_blocks) =
@@ -1453,6 +1707,418 @@ mod tests {
             got.iter().all(|&v| (v - 0.25).abs() > 0.05 || v > 0.35),
             "old muted marker must not contaminate steady-state VAD stream"
         );
+
+        controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+    }
+
+    /// Round 15 Finding 1 (failure before delivery):
+    /// If `stop_tap` fails while the daemon tap is still active, the controller MUST NOT emit Idle;
+    /// it transitions to `StopUnconfirmed`, blocks restart until reconciled, and succeeds on Retry Stop.
+    #[tokio::test]
+    async fn stop_failure_before_delivery_enters_stop_unconfirmed_blocks_restart_and_recovers_on_retry_stop() {
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let converter = Arc::new(ControllableConverter::instant());
+        let (vad1, _, _) = RecordingVad::new(true);
+
+        controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad1,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        // Inject Stop failure before daemon delivery (tap remains active!)
+        backend.enqueue_stop_fault(StopFaultMode::FailBeforeDelivery);
+
+        let err = controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Local conversion stopped. Cable status unconfirmed"),
+            "expected explicit unconfirmed message, got: {err}"
+        );
+        assert_eq!(
+            controller.current_state(),
+            HandsFreeLifecycleState::StopUnconfirmed,
+            "failed stop with active tap MUST enter StopUnconfirmed, NOT Idle"
+        );
+        assert!(
+            backend.tap_active.load(Ordering::Acquire),
+            "mock tap should still be active before retry"
+        );
+        let events_after_fail = sink.snapshot();
+        assert!(
+            !events_after_fail
+                .iter()
+                .any(|e| matches!(e, HandsFreeEvent::State(HandsFreeLifecycleState::Idle))),
+            "MUST NOT emit Idle when daemon tap stop is unconfirmed: {events_after_fail:?}"
+        );
+
+        // Restart MUST be blocked until previous session is reconciled!
+        let (vad_blocked, _, _) = RecordingVad::new(true);
+        let restart_err = controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad_blocked,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            restart_err.contains("Cable status unconfirmed"),
+            "start must be blocked while StopUnconfirmed: {restart_err}"
+        );
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 1);
+
+        // Retry Stop MUST NOT take the idle shortcut — it retries daemon stop and reconciles to Idle!
+        let reconciled = controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+        assert_eq!(reconciled, HandsFreeLifecycleState::Idle);
+        assert_eq!(controller.current_state(), HandsFreeLifecycleState::Idle);
+        assert!(!backend.tap_active.load(Ordering::Acquire));
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 2);
+
+        // Next deliberate session starts cleanly after reconciliation
+        let (vad2, _, _) = RecordingVad::new(true);
+        let restarted = controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad2,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restarted, HandsFreeLifecycleState::Running);
+        controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+    }
+
+    /// Round 15 Finding 1 (lost reply after daemon already stopped):
+    /// If the daemon deactivated its tap & confirmed flush before the reply was lost,
+    /// `stop()` reconciles via `query_tap_status` directly to `Idle` without restarting capture.
+    #[tokio::test]
+    async fn stop_lost_reply_reconciles_to_idle_via_daemon_status_without_restarting_capture() {
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let converter = Arc::new(ControllableConverter::instant());
+        let (vad, _, _) = RecordingVad::new(true);
+
+        controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        backend.enqueue_stop_fault(StopFaultMode::LostReplyAfterStop);
+
+        let st = controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+        assert_eq!(st, HandsFreeLifecycleState::Idle);
+        assert_eq!(controller.current_state(), HandsFreeLifecycleState::Idle);
+        assert!(!backend.tap_active.load(Ordering::Acquire));
+        assert_eq!(
+            backend.start_calls.load(Ordering::SeqCst),
+            1,
+            "reconciling a lost reply must NEVER restart capture"
+        );
+        assert!(
+            backend.status_calls.load(Ordering::SeqCst) >= 1,
+            "controller must query daemon status to reconcile lost stop reply"
+        );
+    }
+
+    /// Round 15 Finding 1 (self-exit cleanup path):
+    /// If the worker exits on a fatal error and its cleanup `stop_tap` fails while tap stays active,
+    /// it MUST enter `StopUnconfirmed` rather than silently ignoring the error and emitting `Idle`.
+    #[tokio::test]
+    async fn self_exit_cleanup_unconfirmed_tap_stop_enters_stop_unconfirmed_instead_of_idle() {
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let converter = Arc::new(ControllableConverter::instant());
+        let (vad, _, _) = RecordingVad::new(false);
+
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let fc = Arc::clone(&factory_calls);
+        let failing_factory: DownsamplerFactory = Arc::new(move || {
+            if fc.fetch_add(1, Ordering::SeqCst) == 0 {
+                StreamingSincResampler::new(CANONICAL_SAMPLE_RATE, ASR_SAMPLE_RATE, 1024)
+            } else {
+                Err("injected resampler failure".into())
+            }
+        });
+
+        controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad,
+                failing_factory,
+            )
+            .await
+            .unwrap();
+
+        // Fail the cleanup stop_tap before delivery when self-exit triggers!
+        backend.enqueue_stop_fault(StopFaultMode::FailBeforeDelivery);
+        backend.generation.store(2, Ordering::SeqCst);
+        backend.enqueue_poll(PollAudioResult {
+            samples_48k: vec![0.5_f32; RNNOISE_FRAME_SIZE * 10],
+            generation: 2,
+            tap_active: true,
+            dropped_blocks: 0,
+        });
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+
+        assert_eq!(
+            controller.current_state(),
+            HandsFreeLifecycleState::StopUnconfirmed,
+            "unconfirmed self-exit cleanup MUST enter StopUnconfirmed, NOT Idle"
+        );
+
+        // Retry Stop reconciles cleanly
+        let st = controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+        assert_eq!(st, HandsFreeLifecycleState::Idle);
+    }
+
+    /// Round 15 Finding 2 (engine unavailable -> stop cleanly + allow next deliberate session):
+    #[tokio::test]
+    async fn engine_unavailable_error_stops_cleanly_reports_clause_and_allows_next_deliberate_session() {
+        struct UnloadedConverter;
+        impl HandsFreeConverter for UnloadedConverter {
+            fn convert_clause_streaming(
+                &self,
+                _samples_16k: &[f32],
+                _voice_id: &str,
+                _glossary: &[(String, String)],
+                _mimi_batch_frames: usize,
+                _on_chunk: &mut (dyn FnMut(&[f32]) + Send),
+            ) -> Result<StreamingPhraseMetrics, ClauseConvertError> {
+                Err(ClauseConvertError::EngineUnavailable(
+                    "Live engine unloaded".into(),
+                ))
+            }
+        }
+
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let (vad1, _, _) = RecordingVad::new(true);
+
+        controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::new(UnloadedConverter),
+                vad1,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        backend.enqueue_poll(PollAudioResult {
+            samples_48k: vec![0.5_f32; RNNOISE_FRAME_SIZE * 10],
+            generation: 1,
+            tap_active: true,
+            dropped_blocks: 0,
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert_eq!(
+            controller.current_state(),
+            HandsFreeLifecycleState::Idle,
+            "EngineUnavailable MUST stop streaming cleanly and transition to Idle"
+        );
+        assert!(!backend.tap_active.load(Ordering::Acquire));
+        let events = sink.snapshot();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                HandsFreeEvent::Error(m) if m.contains("clause #1") && m.contains("unavailable")
+            )),
+            "expected explicit fatal Error naming clause #1, got {events:?}"
+        );
+
+        // Next deliberate session with a healthy converter starts & converts cleanly!
+        let (vad2, _, _) = RecordingVad::new(true);
+        let healthy = Arc::new(ControllableConverter::instant());
+        controller
+            .start(
+                fast_config(true, false),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&healthy),
+                vad2,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+        let g = backend.generation.load(Ordering::Acquire);
+        backend.enqueue_poll(PollAudioResult {
+            samples_48k: vec![0.6_f32; RNNOISE_FRAME_SIZE * 10],
+            generation: g,
+            tap_active: true,
+            dropped_blocks: 0,
+        });
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(
+            sink.snapshot()
+                .iter()
+                .any(|e| matches!(e, HandsFreeEvent::Clause(c) if c.clause_id == 1)),
+            "next deliberate session after recovery must convert speech cleanly"
+        );
+        controller
+            .stop(Arc::clone(&backend), Arc::clone(&sink))
+            .await
+            .unwrap();
+    }
+
+    /// Round 15 Finding 2 (recoverable per-clause failure -> warn with clause ID, never auto-replay, keep running):
+    #[tokio::test]
+    async fn recoverable_clause_conversion_error_warns_with_clause_id_skips_without_replay_and_continues() {
+        struct FailFirstThenSucceedConverter {
+            calls: AtomicUsize,
+        }
+
+        impl HandsFreeConverter for FailFirstThenSucceedConverter {
+            fn convert_clause_streaming(
+                &self,
+                _samples_16k: &[f32],
+                voice_id: &str,
+                _glossary: &[(String, String)],
+                _mimi_batch_frames: usize,
+                on_chunk: &mut (dyn FnMut(&[f32]) + Send),
+            ) -> Result<StreamingPhraseMetrics, ClauseConvertError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Emit partial chunk then fail -> MUST NOT auto-replay or play partial local preview!
+                    on_chunk(&vec![0.11_f32; 480]);
+                    return Err(ClauseConvertError::ClauseFailed(
+                        "transient TTS decode fault".into(),
+                    ));
+                }
+                let chunk = vec![0.88_f32; 2400];
+                on_chunk(&chunk);
+                Ok(StreamingPhraseMetrics {
+                    transcript: "second clause ok".into(),
+                    normalized_text: "second clause ok".into(),
+                    voice_id: voice_id.to_string(),
+                    asr_ms: 10,
+                    tts_first_chunk_ms: 12,
+                    tts_total_ms: 20,
+                    total_ms: 30,
+                    first_audio_from_start_ms: 22,
+                    audio_samples_24k: chunk.len(),
+                    audio_duration_sec: chunk.len() as f32 / POCKET_TTS_SAMPLE_RATE as f32,
+                })
+            }
+        }
+
+        let controller = HandsFreeController::new();
+        let backend = Arc::new(MockBackend::new(0));
+        let sink = Arc::new(CollectingSink::default());
+        let converter = Arc::new(FailFirstThenSucceedConverter {
+            calls: AtomicUsize::new(0),
+        });
+        let (vad, _, _) = RecordingVad::new(true);
+
+        controller
+            .start(
+                fast_config(true, true),
+                Arc::clone(&backend),
+                Arc::clone(&sink),
+                Arc::clone(&converter),
+                vad,
+                default_downsampler_factory(),
+            )
+            .await
+            .unwrap();
+
+        // Clause #1 fails transiently, Clause #2 succeeds
+        backend.enqueue_poll(PollAudioResult {
+            samples_48k: vec![0.4_f32; RNNOISE_FRAME_SIZE * 10],
+            generation: 1,
+            tap_active: true,
+            dropped_blocks: 0,
+        });
+        backend.enqueue_poll(PollAudioResult {
+            samples_48k: vec![0.7_f32; RNNOISE_FRAME_SIZE * 10],
+            generation: 1,
+            tap_active: true,
+            dropped_blocks: 0,
+        });
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        assert_eq!(
+            controller.current_state(),
+            HandsFreeLifecycleState::Running,
+            "recoverable per-clause error must keep streaming active"
+        );
+        assert_eq!(
+            converter.calls.load(Ordering::SeqCst),
+            2,
+            "failed clause #1 must NEVER be auto-replayed (expected exactly 2 converter calls)"
+        );
+        let events = sink.snapshot();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                HandsFreeEvent::Warning(m) if m.contains("clause #1") && m.contains("transient TTS decode fault")
+            )),
+            "expected Warning naming clause #1, got {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, HandsFreeEvent::Error(_))),
+            "recoverable clause skip must NOT emit fatal Error: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HandsFreeEvent::Clause(c) if c.clause_id == 2 && c.transcript == "second clause ok")),
+            "clause #2 must still convert and emit normally after clause #1 skip: {events:?}"
+        );
+        // Only clause #2's local preview (0.88) should play; aborted clause #1's partial preview (0.11) must be discarded!
+        let previews = backend.local_previews.lock().unwrap().clone();
+        assert_eq!(previews.len(), 1);
+        assert!((previews[0][0] - 0.88).abs() < 1e-5);
 
         controller
             .stop(Arc::clone(&backend), Arc::clone(&sink))

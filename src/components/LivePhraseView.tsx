@@ -66,6 +66,7 @@ export const LivePhraseView: React.FC<Props> = ({
 
   const handsFreeActive = handsFreeState !== "idle";
   const handsFreeRunning = handsFreeState === "running";
+  const handsFreeUnconfirmed = handsFreeState === "stop_unconfirmed";
   const handsFreeTransitioning =
     handsFreeState === "starting" || handsFreeState === "stopping";
 
@@ -301,7 +302,7 @@ export const LivePhraseView: React.FC<Props> = ({
     setErrorMsg(null);
     setHandsFreeWarning(null);
     try {
-      if (handsFreeRunning) {
+      if (handsFreeRunning || handsFreeUnconfirmed) {
         setHandsFreeState("stopping");
         const nextState = await daemonApi.stopHandsFreeLiveAccent();
         setHandsFreeState(nextState);
@@ -485,8 +486,13 @@ export const LivePhraseView: React.FC<Props> = ({
             ) : (
               <button
                 onClick={handleToggleWarmup}
-                disabled={warming}
-                className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition ${
+                disabled={warming || handsFreeActive || holding || converting}
+                title={
+                  handsFreeActive
+                    ? "Stop Hands-Free Live Streaming before unloading the warm engine."
+                    : undefined
+                }
+                className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${
                   engineWarm
                     ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
                     : "bg-cyan-500 text-slate-950 hover:bg-cyan-400"
@@ -509,6 +515,16 @@ export const LivePhraseView: React.FC<Props> = ({
           </div>
         </div>
       </div>
+
+      {handsFreeUnconfirmed && (
+        <div className="flex items-center gap-2 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-2.5 text-xs text-rose-100">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+          <span>
+            <strong>Local conversion stopped. Cable status unconfirmed.</strong> Click{" "}
+            <em>Retry Stop</em> below to confirm the virtual cable is silent before restarting.
+          </span>
+        </div>
+      )}
 
       {(errorMsg || telemetry.last_playback_error) && (
         <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
@@ -587,11 +603,13 @@ export const LivePhraseView: React.FC<Props> = ({
               disabled={
                 converting ||
                 handsFreeTransitioning ||
-                (isTauriRuntime() && !modelStatus?.all_phase3_ready) ||
-                (!handsFreeRunning && !engineRunning)
+                (!handsFreeUnconfirmed && isTauriRuntime() && !modelStatus?.all_phase3_ready) ||
+                (!handsFreeRunning && !handsFreeUnconfirmed && !engineRunning)
               }
               className={`mt-4 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                handsFreeRunning
+                handsFreeUnconfirmed
+                  ? "border border-rose-400/70 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30"
+                  : handsFreeRunning
                   ? "border border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
                   : handsFreeTransitioning
                   ? "border border-amber-400/50 bg-amber-500/15 text-amber-200"
@@ -611,6 +629,8 @@ export const LivePhraseView: React.FC<Props> = ({
                 ? "Stopping Hands-Free Live Streaming..."
                 : handsFreeState === "starting"
                 ? "Starting Hands-Free Live Streaming..."
+                : handsFreeUnconfirmed
+                ? "Retry Stop (Confirm Cable Silent)"
                 : handsFreeRunning
                 ? "Stop Hands-Free Live Streaming (VAD + Mimi)"
                 : !routeToVirtual && previewOnSpeakers

@@ -341,6 +341,9 @@ pub enum DaemonCommand {
     PollLiveStreamAudio,
     /// Gate 2 Hands-Free Live Mode: stop tapping live capture frames.
     StopLiveStreamTap,
+    /// Gate 2 Hands-Free Live Mode: query authoritative daemon tap state and renderer flush
+    /// acknowledgement (used to reconcile lost replies or unconfirmed Stop calls).
+    GetLiveTapStatus,
     /// Gate 2 Streaming Playback: push a streaming PCM chunk (e.g. 4-frame 24 kHz Mimi batch) directly
     /// through the daemon's persistent 24->48 kHz resampler and backpressured Converted ring.
     PushConvertedPcm {
@@ -362,6 +365,11 @@ pub enum DaemonResponse {
     DspConfig(DspConfig),
     PhraseCaptureStarted { generation: u64 },
     LiveTapStarted { generation: u64 },
+    LiveTapStatus {
+        tap_active: bool,
+        generation: u64,
+        flush_confirmed: bool,
+    },
     LiveAudioChunk {
         samples_48k: Vec<f32>,
         generation: u64,
@@ -551,6 +559,9 @@ pub enum HandsFreeLifecycleState {
     Starting,
     Running,
     Stopping,
+    /// Local conversion stopped, but daemon tap deactivation / renderer flush confirmation
+    /// has not been verified yet. Blocks restart until reconciled via Retry Stop.
+    StopUnconfirmed,
 }
 
 impl Default for HandsFreeLifecycleState {

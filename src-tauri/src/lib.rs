@@ -14,8 +14,8 @@ use accentflow_ai::pocket_tts::POCKET_TTS_SAMPLE_RATE;
 use accentflow_ai::runtime::ensure_ort_initialized;
 use accentflow_ai::text_norm::normalize_for_tts;
 use accentflow_ai::{
-    dub_studio_segments, export_segments_to_srt, transcribe_media_file, LivePhraseEngine,
-    StreamingPhraseMetrics,
+    dub_studio_segments, export_segments_to_srt, transcribe_media_file, AiPipelineError,
+    LivePhraseEngine, StreamingPhraseMetrics,
 };
 use accentflow_protocol::{
     DaemonCommand, DaemonResponse, DeviceList, DiagnosticsReport, DspConfig, DubExportFormat,
@@ -23,8 +23,9 @@ use accentflow_protocol::{
     StudioDubResult, StudioTranscript, TranscriptSegment, VideoOverrunPolicy, DAEMON_PIPE_NAME,
 };
 use handsfree::{
-    default_downsampler_factory, BoxFuture, HandsFreeBackend, HandsFreeController,
-    HandsFreeConverter, HandsFreeEvent, HandsFreeEventSink, HandsFreeStartConfig, PollAudioResult,
+    default_downsampler_factory, BoxFuture, ClauseConvertError, HandsFreeBackend,
+    HandsFreeController, HandsFreeConverter, HandsFreeEvent, HandsFreeEventSink,
+    HandsFreeStartConfig, PollAudioResult, TapStatus,
 };
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -415,6 +416,24 @@ impl HandsFreeBackend for DaemonHandsFreeBackend {
         })
     }
 
+    fn query_tap_status(&self) -> BoxFuture<'_, Result<TapStatus, String>> {
+        Box::pin(async move {
+            match send_raw_once(&DaemonCommand::GetLiveTapStatus).await? {
+                DaemonResponse::LiveTapStatus {
+                    tap_active,
+                    generation,
+                    flush_confirmed,
+                } => Ok(TapStatus {
+                    tap_active,
+                    generation,
+                    flush_confirmed,
+                }),
+                DaemonResponse::Error { message } => Err(message),
+                _ => Err("Unexpected response to GetLiveTapStatus".into()),
+            }
+        })
+    }
+
     fn poll_audio(&self) -> BoxFuture<'_, Result<PollAudioResult, String>> {
         Box::pin(async move {
             match send_raw_once(&DaemonCommand::PollLiveStreamAudio).await? {
@@ -518,15 +537,20 @@ impl HandsFreeConverter for WarmEngineConverter {
         glossary: &[(String, String)],
         mimi_batch_frames: usize,
         on_chunk: &mut (dyn FnMut(&[f32]) + Send),
-    ) -> Result<StreamingPhraseMetrics, String> {
+    ) -> Result<StreamingPhraseMetrics, ClauseConvertError> {
         let mut guard = self.engine.lock().unwrap();
         let Some(ref mut eng) = *guard else {
-            return Err("Live engine unloaded".to_string());
+            return Err(ClauseConvertError::EngineUnavailable(
+                "Live engine unloaded".to_string(),
+            ));
         };
         eng.convert_pcm_16k_streaming(samples_16k, voice_id, glossary, mimi_batch_frames, |pcm| {
             on_chunk(pcm);
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| match e {
+            AiPipelineError::ModelsNotReady => ClauseConvertError::EngineUnavailable(e.to_string()),
+            other => ClauseConvertError::ClauseFailed(other.to_string()),
+        })
     }
 }
 
@@ -647,9 +671,16 @@ async fn warmup_live_phrase(state: State<'_, LivePhraseState>) -> Result<bool, S
 }
 
 #[tauri::command]
-fn unload_live_phrase(state: State<'_, LivePhraseState>) -> bool {
+fn unload_live_phrase(state: State<'_, LivePhraseState>) -> Result<bool, String> {
+    let hf_state = state.handsfree.current_state();
+    if hf_state != HandsFreeLifecycleState::Idle {
+        return Err(format!(
+            "Cannot unload warm engine while Hands-Free Live Mode is {:?}. Stop and reconcile Hands-Free first.",
+            hf_state
+        ));
+    }
     *state.engine.lock().unwrap() = None;
-    true
+    Ok(true)
 }
 
 #[tauri::command]

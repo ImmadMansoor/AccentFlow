@@ -382,7 +382,8 @@ export type HandsFreeLifecycleState =
   | "idle"
   | "starting"
   | "running"
-  | "stopping";
+  | "stopping"
+  | "stop_unconfirmed";
 
 export interface HandsFreeClauseEvent {
   clause_id: number;

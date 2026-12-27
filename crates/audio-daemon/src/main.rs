@@ -256,6 +256,15 @@ fn handle_command(
                 },
             }
         }
+        DaemonCommand::GetLiveTapStatus => {
+            let guard = engine.lock().unwrap();
+            let (tap_active, generation, flush_confirmed) = guard.get_live_tap_status();
+            DaemonResponse::LiveTapStatus {
+                tap_active,
+                generation,
+                flush_confirmed,
+            }
+        }
         DaemonCommand::PushConvertedPcm {
             generation,
             sample_rate,

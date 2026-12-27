@@ -721,6 +721,16 @@ impl AudioEngine {
         Ok(())
     }
 
+    /// Gate 2 Hands-Free Live Mode: query authoritative daemon tap state, current generation,
+    /// and renderer flush acknowledgement (for Stop reconciliation after IPC failures/lost replies).
+    pub fn get_live_tap_status(&self) -> (bool, u64, bool) {
+        (
+            self.shared.live_tap_active.load(Ordering::Acquire),
+            self.shared.current_generation(),
+            self.shared.flush_confirmed.load(Ordering::Acquire),
+        )
+    }
+
     #[doc(hidden)]
     pub fn set_status_running_for_test(&self) {
         self.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
