@@ -342,6 +342,8 @@ export interface DubbedSegmentReport {
   target_end_sec: number;
   actual_start_sec: number;
   actual_end_sec: number;
+  actual_start_sample: number;
+  actual_end_sample: number;
   raw_tts_sec: number;
   stretch_ratio: number;
   start_slip_ms: number;

@@ -373,7 +373,12 @@ async fn export_transcript_srt(
 // Phase 3: Studio British/American Dubbing & Live Phrase 1-2s Accent Mode
 // ============================================================================
 
-struct LivePhraseState(Mutex<Option<LivePhraseEngine>>);
+struct LivePhraseState {
+    engine: Mutex<Option<LivePhraseEngine>>,
+    /// Daemon output generation token captured when `live_phrase_ptt_start` began.
+    /// Sent back on automatic PTT injection so takes paused across mute/mode-change/device-loss are rejected.
+    active_take_generation: Mutex<Option<u64>>,
+}
 
 #[tauri::command]
 fn preview_normalized_segments(texts: Vec<String>, glossary: Vec<(String, String)>) -> Vec<String> {
@@ -462,6 +467,8 @@ async fn play_wav_preview(
         wav_path,
         route_to_virtual,
         preview_on_speakers,
+        // Explicit user Replay is a fresh deliberate request (not bound to an older take generation)
+        expected_generation: None,
     })
     .await?
     {
@@ -474,7 +481,7 @@ async fn play_wav_preview(
 #[tauri::command]
 async fn warmup_live_phrase(state: State<'_, LivePhraseState>) -> Result<bool, String> {
     {
-        if state.0.lock().unwrap().is_some() {
+        if state.engine.lock().unwrap().is_some() {
             return Ok(true);
         }
     }
@@ -485,32 +492,40 @@ async fn warmup_live_phrase(state: State<'_, LivePhraseState>) -> Result<bool, S
     .await
     .map_err(|e| e.to_string())??;
 
-    *state.0.lock().unwrap() = Some(loaded);
+    *state.engine.lock().unwrap() = Some(loaded);
     Ok(true)
 }
 
 #[tauri::command]
 fn unload_live_phrase(state: State<'_, LivePhraseState>) -> bool {
-    *state.0.lock().unwrap() = None;
+    *state.engine.lock().unwrap() = None;
     true
 }
 
 #[tauri::command]
 fn is_live_phrase_warm(state: State<'_, LivePhraseState>) -> bool {
-    state.0.lock().unwrap().is_some()
+    state.engine.lock().unwrap().is_some()
 }
 
 #[tauri::command]
-async fn live_phrase_ptt_start() -> Result<(), String> {
+async fn live_phrase_ptt_start(state: State<'_, LivePhraseState>) -> Result<(), String> {
     match send_to_daemon(DaemonCommand::StartPhraseCapture).await? {
-        DaemonResponse::Ok { .. } => Ok(()),
+        DaemonResponse::PhraseCaptureStarted { generation } => {
+            *state.active_take_generation.lock().unwrap() = Some(generation);
+            Ok(())
+        }
+        DaemonResponse::Ok { .. } => {
+            *state.active_take_generation.lock().unwrap() = None;
+            Ok(())
+        }
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected response to StartPhraseCapture".into()),
     }
 }
 
 #[tauri::command]
-async fn live_phrase_ptt_cancel() -> Result<(), String> {
+async fn live_phrase_ptt_cancel(state: State<'_, LivePhraseState>) -> Result<(), String> {
+    *state.active_take_generation.lock().unwrap() = None;
     match send_to_daemon(DaemonCommand::CancelPhraseCapture).await? {
         DaemonResponse::Ok { .. } => Ok(()),
         DaemonResponse::Error { message } => Err(message),
@@ -526,6 +541,8 @@ async fn live_phrase_ptt_stop(
     route_to_virtual: bool,
     preview_on_speakers: bool,
 ) -> Result<LivePhraseResult, String> {
+    let take_generation = state.active_take_generation.lock().unwrap().take();
+
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -544,7 +561,7 @@ async fn live_phrase_ptt_stop(
     }
 
     // Ensure warm LivePhraseEngine is loaded
-    let mut engine_opt = state.0.lock().unwrap().take();
+    let mut engine_opt = state.engine.lock().unwrap().take();
     if engine_opt.is_none() {
         let models_dir = default_models_dir();
         let loaded = tokio::task::spawn_blocking(move || {
@@ -568,7 +585,7 @@ async fn live_phrase_ptt_stop(
     .map_err(|e| e.to_string())?;
 
     // Return warm engine back to state
-    *state.0.lock().unwrap() = Some(engine);
+    *state.engine.lock().unwrap() = Some(engine);
     let mut phrase_res = result?;
 
     if !phrase_res.transcript.trim().is_empty() && (route_to_virtual || preview_on_speakers) {
@@ -576,6 +593,7 @@ async fn live_phrase_ptt_stop(
             wav_path: phrase_res.wav_path.clone(),
             route_to_virtual,
             preview_on_speakers,
+            expected_generation: take_generation,
         })
         .await
         {
@@ -599,7 +617,10 @@ async fn live_phrase_ptt_stop(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(LivePhraseState(Mutex::new(None)))
+        .manage(LivePhraseState {
+            engine: Mutex::new(None),
+            active_take_generation: Mutex::new(None),
+        })
         .invoke_handler(tauri::generate_handler![
             daemon_ping,
             list_devices,

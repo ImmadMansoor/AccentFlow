@@ -307,8 +307,17 @@ where
         hard_video_end_samples,
     )?;
 
-    // Mix isolated background music bed cleanly in float without flat-topped clipping (-1.5 dB bed headroom)
-    if let Some(bed) = accompaniment_48k {
+    // Mix isolated background music bed cleanly in float without flat-topped clipping (-1.5 dB bed headroom).
+    // For VideoRemux, cap music bed length at max(hard_video_end, speech_end) so a slightly longer
+    // background bed never triggers a false speech overrun!
+    if let Some(mut bed) = accompaniment_48k {
+        if let Some(hard_end) = hard_video_end_samples {
+            let speech_end = reports.iter().map(|r| r.actual_end_sample).max().unwrap_or(0);
+            let allowed_bed_len = hard_end.max(speech_end);
+            if bed.len() > allowed_bed_len {
+                bed.truncate(allowed_bed_len);
+            }
+        }
         mix_narration_and_bed_peak_safe(&mut timeline_48k, &bed, 0.84_f32);
     }
 

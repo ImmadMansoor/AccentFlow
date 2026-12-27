@@ -170,15 +170,17 @@ fn handle_command(
         }
         DaemonCommand::CancelConvertedPlayback => {
             let guard = engine.lock().unwrap();
-            guard.cancel_converted_playback();
-            DaemonResponse::Telemetry(guard.get_telemetry())
+            match guard.cancel_converted_playback() {
+                Ok(()) => DaemonResponse::Telemetry(guard.get_telemetry()),
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
         }
         DaemonCommand::StartPhraseCapture => {
             let guard = engine.lock().unwrap();
             match guard.start_phrase_capture() {
-                Ok(()) => DaemonResponse::Ok {
-                    message: "Capturing live phrase".into(),
-                },
+                Ok(generation) => DaemonResponse::PhraseCaptureStarted { generation },
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
                 },
@@ -206,9 +208,15 @@ fn handle_command(
             wav_path,
             route_to_virtual,
             preview_on_speakers,
+            expected_generation,
         } => {
             let guard = engine.lock().unwrap();
-            match guard.inject_audio_file(&wav_path, route_to_virtual, preview_on_speakers) {
+            match guard.inject_audio_file(
+                &wav_path,
+                route_to_virtual,
+                preview_on_speakers,
+                expected_generation,
+            ) {
                 Ok(()) => DaemonResponse::Ok {
                     message: "Injected audio playback".into(),
                 },

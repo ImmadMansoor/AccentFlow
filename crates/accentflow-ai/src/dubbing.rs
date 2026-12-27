@@ -203,6 +203,8 @@ pub fn assemble_aligned_timeline_48k_with_video_end(
             target_end_sec: seg.target_end_sec,
             actual_start_sec,
             actual_end_sec,
+            actual_start_sample,
+            actual_end_sample: end_sample,
             raw_tts_sec,
             stretch_ratio,
             start_slip_ms,
@@ -232,8 +234,9 @@ pub fn assemble_aligned_timeline_48k_with_video_end(
     Ok((timeline, reports))
 }
 
-/// Checks rendered speech end against an exact video stream end (in 48 kHz samples) BEFORE
-/// millisecond rounding. Returns `Err(DubbingError::VideoOverrun)` if speech exceeds by even 1 sample.
+/// Checks rendered speech end against an exact video stream end (in 48 kHz integer samples) BEFORE
+/// millisecond rounding. Uses integer `actual_end_sample` directly (never f32 second round-tripping).
+/// Returns `Err(DubbingError::VideoOverrun)` if speech exceeds by even 1 sample.
 pub fn validate_video_end_boundary(
     rendered_speech_end_samples: usize,
     video_end_samples_48k: usize,
@@ -242,10 +245,9 @@ pub fn validate_video_end_boundary(
     if rendered_speech_end_samples > video_end_samples_48k {
         let overrun_samples = rendered_speech_end_samples - video_end_samples_48k;
         let overrun_ms = (overrun_samples as f64 / CANONICAL_SAMPLE_RATE as f64) * 1000.0;
-        let sr = CANONICAL_SAMPLE_RATE as f64;
         let mut offending: Vec<usize> = reports
             .iter()
-            .filter(|r| (r.actual_end_sec as f64 * sr).round() as usize > video_end_samples_48k)
+            .filter(|r| r.actual_end_sample > video_end_samples_48k)
             .map(|r| r.id)
             .collect();
         if offending.is_empty() {
@@ -333,24 +335,29 @@ pub fn export_dubbed_output(
         }
         DubExportFormat::Mp3 => {
             let tmp_out = output_path.with_extension("tmp.mp3");
-            let status = Command::new("ffmpeg")
+            let out = Command::new("ffmpeg")
                 .args([
                     "-y",
                     "-v",
                     "error",
                     "-i",
                     &preview_wav_path.to_string_lossy(),
+                    "-af",
+                    "channelmap=map=0:channel_layout=mono",
                     "-c:a",
                     "libmp3lame",
                     "-b:a",
                     "192k",
                     &tmp_out.to_string_lossy(),
                 ])
-                .status()
+                .output()
                 .map_err(|e| DubbingError::Ffmpeg(e.to_string()))?;
-            if !status.success() {
+            if !out.status.success() {
                 let _ = std::fs::remove_file(&tmp_out);
-                return Err(DubbingError::Ffmpeg("FFmpeg MP3 encoding failed".into()));
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(DubbingError::Ffmpeg(format!(
+                    "FFmpeg MP3 encoding failed: {stderr}"
+                )));
             }
             std::fs::rename(&tmp_out, output_path)?;
         }
@@ -361,12 +368,13 @@ pub fn export_dubbed_output(
             let timing = probe_video_stream_timing(video)
                 .map_err(|e| DubbingError::Ffmpeg(e.to_string()))?;
 
-            // Determine actual rendered speech end (in exact 48 kHz samples)
+            // Use exact integer sample positions (NEVER f32 second round-tripping!) so 57,600 samples
+            // at 48 kHz stays exact 57,600 and never falsely rounds up to 57,601.
             let speech_end_samples = reports
                 .iter()
-                .map(|r| (r.actual_end_sec as f64 * CANONICAL_SAMPLE_RATE as f64).ceil() as usize)
+                .map(|r| r.actual_end_sample)
                 .max()
-                .unwrap_or(timeline_48k.len())
+                .unwrap_or(0)
                 .max(timeline_48k.len());
 
             let overrun_check =
@@ -378,7 +386,7 @@ pub fn export_dubbed_output(
                 (Err(DubbingError::VideoOverrun { overrun_ms, .. }), VideoOverrunPolicy::ExtendFreezeFrame) => {
                     let pad_secs = (overrun_ms / 1000.0) + 0.05;
                     let vf = format!("tpad=stop_mode=clone:stop_duration={pad_secs:.4}");
-                    let status = Command::new("ffmpeg")
+                    let out = Command::new("ffmpeg")
                         .args([
                             "-y",
                             "-v",
@@ -393,6 +401,8 @@ pub fn export_dubbed_output(
                             "1:a:0",
                             "-vf",
                             &vf,
+                            "-af",
+                            "channelmap=map=0:channel_layout=mono",
                             "-c:v",
                             "libx264",
                             "-preset",
@@ -405,13 +415,14 @@ pub fn export_dubbed_output(
                             "192k",
                             &tmp_out.to_string_lossy(),
                         ])
-                        .status()
+                        .output()
                         .map_err(|e| DubbingError::Ffmpeg(e.to_string()))?;
-                    if !status.success() {
+                    if !out.status.success() {
                         let _ = std::fs::remove_file(&tmp_out);
-                        return Err(DubbingError::Ffmpeg(
-                            "FFmpeg freeze-frame video extension failed".into(),
-                        ));
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(DubbingError::Ffmpeg(format!(
+                            "FFmpeg freeze-frame video extension failed: {stderr}"
+                        )));
                     }
                 }
                 (Ok(()), _) => {
@@ -424,7 +435,9 @@ pub fn export_dubbed_output(
                     } else {
                         preview_wav_path
                     };
-                    let status = Command::new("ffmpeg")
+                    // Explicit mono channelmap required because hound writes 1-ch float WAV as "1 channels (FL)"
+                    // which FFmpeg 9+ native AAC encoder rejects without explicit mono layout mapping.
+                    let out = Command::new("ffmpeg")
                         .args([
                             "-y",
                             "-v",
@@ -437,6 +450,8 @@ pub fn export_dubbed_output(
                             "0:v:0",
                             "-map",
                             "1:a:0",
+                            "-af",
+                            "channelmap=map=0:channel_layout=mono",
                             "-c:v",
                             "copy",
                             "-c:a",
@@ -445,13 +460,14 @@ pub fn export_dubbed_output(
                             "192k",
                             &tmp_out.to_string_lossy(),
                         ])
-                        .status()
+                        .output()
                         .map_err(|e| DubbingError::Ffmpeg(e.to_string()))?;
-                    if !status.success() {
+                    if !out.status.success() {
                         let _ = std::fs::remove_file(&tmp_out);
-                        return Err(DubbingError::Ffmpeg(
-                            "FFmpeg video remux failed (ensure source file has a video track)".into(),
-                        ));
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(DubbingError::Ffmpeg(format!(
+                            "FFmpeg video remux failed: {stderr}"
+                        )));
                     }
                 }
                 (Err(e), _) => return Err(e),
@@ -535,6 +551,8 @@ mod tests {
             target_end_sec: 5.0,
             actual_start_sec: 4.0,
             actual_end_sec: 5.000021,
+            actual_start_sample: 4 * CANONICAL_SAMPLE_RATE as usize,
+            actual_end_sample: video_end_samples + 1,
             raw_tts_sec: 1.000021,
             stretch_ratio: 1.0,
             start_slip_ms: 0.0,
@@ -590,5 +608,89 @@ mod tests {
         let bytes = std::fs::read(&tmp).unwrap();
         assert_eq!(&bytes[0..4], b"fLaC");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn real_ffmpeg_video_remux_handles_exact_48000_57600_and_rejects_one_sample_overrun() {
+        // Skip only if ffmpeg/ffprobe are not installed in this environment
+        if Command::new("ffmpeg").arg("-version").output().is_err()
+            || Command::new("ffprobe").arg("-version").output().is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("accentflow-remux-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for frames in [25usize, 30usize] {
+            let dur_sec = frames as f64 / 25.0; // 1.000s (48,000) and 1.200s (57,600)
+            let video = dir.join(format!("v{frames}.mp4"));
+            let gen = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c=black:s=160x90:r=25:d={dur_sec:.3}"),
+                    "-c:v",
+                    "mpeg4",
+                    &video.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            assert!(gen.status.success(), "ffmpeg test video generation failed");
+
+            let end = probe_video_stream_timing(&video).unwrap().end_samples_48k;
+            assert_eq!(end, frames * 1920);
+
+            for extra in [0usize, 1usize] {
+                let seg = RawSynthesizedSegment {
+                    id: 1,
+                    target_start_sec: 0.0,
+                    target_end_sec: dur_sec as f32,
+                    normalized_text: "tone".into(),
+                    pcm_24k: vec![0.1_f32; frames * 960],
+                };
+                let (mut pcm, reports) =
+                    assemble_aligned_timeline_48k_with_video_end(&[seg], 0.0, Some(end)).unwrap();
+                assert_eq!(reports[0].actual_end_sample, end);
+                pcm.resize(pcm.len() + extra, 0.0);
+
+                let out_mp4 = dir.join(format!("out-{frames}-{extra}.mp4"));
+                let preview = dir.join(format!("preview-{frames}-{extra}.wav"));
+                let res = export_dubbed_output(
+                    DubExportFormat::VideoRemux,
+                    &pcm,
+                    &out_mp4,
+                    &preview,
+                    Some(&video),
+                    &reports,
+                    VideoOverrunPolicy::Reject,
+                );
+
+                if extra == 0 {
+                    assert!(
+                        res.is_ok(),
+                        "exact-fit frames={frames} ({end} samples) MUST export cleanly, got {res:?}"
+                    );
+                    assert!(out_mp4.exists(), "output mp4 missing for frames={frames}");
+                } else {
+                    assert!(
+                        matches!(
+                            res,
+                            Err(DubbingError::VideoOverrun {
+                                overrun_samples: 1,
+                                ..
+                            })
+                        ),
+                        "1-sample overrun for frames={frames} MUST be rejected, got {res:?}"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

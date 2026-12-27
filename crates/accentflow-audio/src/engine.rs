@@ -45,6 +45,10 @@ pub enum AudioError {
     DeviceNotFound(String),
     #[error("Routing conflict: {0}")]
     RoutingConflict(String),
+    #[error("Stale take rejected: capture belonged to output generation {expected}, but current generation is {current} (route was muted, switched, or lost while converting)")]
+    StaleGeneration { expected: u64, current: u64 },
+    #[error("Renderer flush acknowledgement timed out (expected generation {expected}, renderer applied {applied}); virtual transmission remains disabled until confirmed")]
+    FlushTimeout { expected: u64, applied: u64 },
     #[error("Audio engine is not running")]
     NotRunning,
 }
@@ -87,6 +91,7 @@ struct SharedState {
     output_mode: AtomicU8,
     output_generation: AtomicU64,
     applied_generation: AtomicU64,
+    flush_confirmed: AtomicBool,
     converted_expected: AtomicBool,
     recording_dropped_frames: AtomicU64,
     recording_frames_written: AtomicU64,
@@ -105,7 +110,10 @@ impl SharedState {
         self.output_generation.load(Ordering::Acquire)
     }
 
-    fn advance_generation(&self, next_mode: OutputMode) -> u64 {
+    fn advance_generation(&self, next_mode: OutputMode, require_render_ack: bool) -> u64 {
+        if require_render_ack {
+            self.flush_confirmed.store(false, Ordering::Release);
+        }
         self.output_mode.store(mode_to_u8(next_mode), Ordering::Release);
         self.converted_expected.store(false, Ordering::Release);
         let next_gen = self.output_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -118,6 +126,31 @@ impl SharedState {
             }
         }
         next_gen
+    }
+
+    fn wait_for_render_ack(&self, expected_gen: u64, timeout: Duration) -> Result<(), AudioError> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.applied_generation.load(Ordering::Acquire) >= expected_gen {
+                self.flush_confirmed.store(true, Ordering::Release);
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        let applied = self.applied_generation.load(Ordering::Acquire);
+        if applied >= expected_gen {
+            self.flush_confirmed.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.flush_confirmed.store(false, Ordering::Release);
+        let err = AudioError::FlushTimeout {
+            expected: expected_gen,
+            applied,
+        };
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.last_playback_error = Some(err.to_string());
+        }
+        Err(err)
     }
 }
 
@@ -159,6 +192,7 @@ impl AudioEngine {
                 output_mode: AtomicU8::new(mode_to_u8(OutputMode::Muted)),
                 output_generation: AtomicU64::new(0),
                 applied_generation: AtomicU64::new(0),
+                flush_confirmed: AtomicBool::new(true),
                 converted_expected: AtomicBool::new(false),
                 recording_dropped_frames: AtomicU64::new(0),
                 recording_frames_written: AtomicU64::new(0),
@@ -217,7 +251,8 @@ impl AudioEngine {
         };
 
         self.capture_stop.store(false, Ordering::SeqCst);
-        let gen = self.shared.advance_generation(initial_mode);
+        let gen = self.shared.advance_generation(initial_mode, false);
+        self.shared.flush_confirmed.store(true, Ordering::Release);
         {
             let mut t = self.shared.telemetry.lock().unwrap();
             t.status = EngineStatus::Running;
@@ -294,7 +329,8 @@ impl AudioEngine {
             }
         }
 
-        let new_gen = self.shared.advance_generation(mode);
+        let has_cluster = self.render_cluster.is_some();
+        let new_gen = self.shared.advance_generation(mode, has_cluster);
         {
             let mut t = self.shared.telemetry.lock().unwrap();
             if let Some(id) = requested_id {
@@ -303,33 +339,30 @@ impl AudioEngine {
             t.last_playback_error = None;
         }
 
-        // Wait briefly for render thread to apply & flush the new generation so old audio is guaranteed cleared
-        if self.render_cluster.is_some() {
-            let deadline = Instant::now() + Duration::from_millis(160);
-            while Instant::now() < deadline {
-                if self.shared.applied_generation.load(Ordering::Acquire) >= new_gen {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(4));
-            }
+        // Synchronously require renderer acknowledgement when active; surface timeout as explicit error
+        // and keep transmission disabled until acknowledged.
+        if has_cluster {
+            self.shared
+                .wait_for_render_ack(new_gen, Duration::from_millis(250))?;
+        } else {
+            self.shared.flush_confirmed.store(true, Ordering::Release);
         }
 
         Ok(())
     }
 
-    /// Immediately cancels pending/playing converted speech, increments generation, and flushes FIFO.
-    pub fn cancel_converted_playback(&self) {
+    /// Immediately cancels pending/playing converted speech, increments generation, and verifies FIFO flush.
+    pub fn cancel_converted_playback(&self) -> Result<(), AudioError> {
         let mode = self.shared.current_mode();
-        let new_gen = self.shared.advance_generation(mode);
-        let deadline = Instant::now() + Duration::from_millis(120);
-        if self.render_cluster.is_some() {
-            while Instant::now() < deadline {
-                if self.shared.applied_generation.load(Ordering::Acquire) >= new_gen {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(4));
-            }
+        let has_cluster = self.render_cluster.is_some();
+        let new_gen = self.shared.advance_generation(mode, has_cluster);
+        if has_cluster {
+            self.shared
+                .wait_for_render_ack(new_gen, Duration::from_millis(250))?;
+        } else {
+            self.shared.flush_confirmed.store(true, Ordering::Release);
         }
+        Ok(())
     }
 
     fn spawn_render_cluster(&mut self, output_id: String) -> Result<(), AudioError> {
@@ -382,7 +415,8 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
-        let _ = self.shared.advance_generation(OutputMode::Muted);
+        let _ = self.shared.advance_generation(OutputMode::Muted, false);
+        self.shared.flush_confirmed.store(true, Ordering::Release);
         self.capture_stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
@@ -511,21 +545,23 @@ impl AudioEngine {
     }
 
     /// Phase 3 Live Phrase Mode: start capturing clean 48 kHz broadcast speech into a preallocated
-    /// 15-second buffer (zero reallocation on the real-time capture thread).
-    pub fn start_phrase_capture(&self) -> Result<(), AudioError> {
+    /// 15-second buffer (zero reallocation on the real-time capture thread) and return the daemon's
+    /// current output generation token so stale in-flight takes cannot play after an intervening mute.
+    pub fn start_phrase_capture(&self) -> Result<u64, AudioError> {
         {
             let t = self.shared.telemetry.lock().unwrap();
             if t.status != EngineStatus::Running {
                 return Err(AudioError::NotRunning);
             }
         }
+        let gen = self.shared.current_generation();
         *self.shared.phrase_capture.lock().unwrap() =
             Some(Vec::with_capacity(MAX_PHRASE_CAPTURE_SAMPLES));
         let mut t = self.shared.telemetry.lock().unwrap();
         t.phrase_capturing = true;
         t.phrase_capture_seconds = 0.0;
         t.phrase_capture_capped = false;
-        Ok(())
+        Ok(gen)
     }
 
     /// Discard an in-progress phrase capture without writing or transmitting.
@@ -561,13 +597,56 @@ impl AudioEngine {
         Ok(samples.len())
     }
 
+    /// Validates whether a virtual injection is permitted for `expected_generation` under the
+    /// daemon's current mode, generation, and flush-confirmation state.
+    fn validate_virtual_injection_gate(
+        &self,
+        expected_generation: Option<u64>,
+    ) -> Result<u64, AudioError> {
+        let mode = self.shared.current_mode();
+        if mode != OutputMode::Converted {
+            let msg = format!(
+                "Virtual cable is currently in {:?} mode. Switch Virtual Output Mode to 'Converted Accent' before routing converted speech (prevents dual-audio leak).",
+                mode
+            );
+            self.shared.telemetry.lock().unwrap().last_playback_error = Some(msg.clone());
+            return Err(AudioError::RoutingConflict(msg));
+        }
+
+        let current_gen = self.shared.current_generation();
+        if !self.shared.flush_confirmed.load(Ordering::Acquire) {
+            let applied = self.shared.applied_generation.load(Ordering::Acquire);
+            let err = AudioError::FlushTimeout {
+                expected: current_gen,
+                applied,
+            };
+            self.shared.telemetry.lock().unwrap().last_playback_error = Some(err.to_string());
+            return Err(err);
+        }
+
+        if let Some(expected) = expected_generation {
+            if expected != current_gen {
+                let err = AudioError::StaleGeneration {
+                    expected,
+                    current: current_gen,
+                };
+                self.shared.telemetry.lock().unwrap().last_playback_error = Some(err.to_string());
+                return Err(err);
+            }
+        }
+
+        Ok(expected_generation.unwrap_or(current_gen))
+    }
+
     /// Injects a synthesized WAV file into the exclusive Virtual Mic queue (ONLY when daemon
-    /// `OutputMode::Converted` owns a valid explicit virtual cable) and/or local speaker monitor.
+    /// `OutputMode::Converted` owns a valid explicit virtual cable and generation matches) and/or
+    /// local speaker monitor.
     pub fn inject_audio_file(
         &self,
         wav_path: &str,
         route_to_virtual: bool,
         preview_on_speakers: bool,
+        expected_generation: Option<u64>,
     ) -> Result<(), AudioError> {
         let mut reader = hound::WavReader::open(wav_path)
             .map_err(|e| AudioError::Recorder(format!("Failed to open WAV {wav_path}: {e}")))?;
@@ -599,15 +678,7 @@ impl AudioEngine {
         let sr = spec.sample_rate;
 
         if route_to_virtual {
-            let mode = self.shared.current_mode();
-            if mode != OutputMode::Converted {
-                let msg = format!(
-                    "Virtual cable is currently in {:?} mode. Switch Virtual Output Mode to 'Converted Accent' before routing converted speech (prevents dual-audio leak).",
-                    mode
-                );
-                self.shared.telemetry.lock().unwrap().last_playback_error = Some(msg.clone());
-                return Err(AudioError::RoutingConflict(msg));
-            }
+            let job_generation = self.validate_virtual_injection_gate(expected_generation)?;
 
             let cluster = self.render_cluster.as_ref().ok_or_else(|| {
                 let msg = "Virtual render session is not active. Select a Virtual Cable and switch to Converted mode first.".to_string();
@@ -622,8 +693,8 @@ impl AudioEngine {
             })?;
 
             // Upsample to canonical 48 kHz using the flushed streaming resampler
-            let mut resampler = StreamingToCanonicalResampler::new(sr)
-                .map_err(AudioError::Resampler)?;
+            let mut resampler =
+                StreamingToCanonicalResampler::new(sr).map_err(AudioError::Resampler)?;
             let mut samples_48k = Vec::with_capacity(
                 ((mono.len() as f64 * CANONICAL_SAMPLE_RATE as f64) / sr as f64).ceil() as usize
                     + 512,
@@ -635,11 +706,13 @@ impl AudioEngine {
                 .finish(&mut samples_48k)
                 .map_err(AudioError::Resampler)?;
 
-            let generation = self.shared.current_generation();
+            // Final generation check immediately before enqueueing (closes resample window too)
+            let _ = self.validate_virtual_injection_gate(expected_generation)?;
+
             cluster
                 .converted_tx
                 .try_send(ConvertedJob {
-                    generation,
+                    generation: job_generation,
                     samples_48k,
                 })
                 .map_err(|e| {
@@ -1084,7 +1157,7 @@ fn virtual_render_loop(
             }
             tracing::warn!("WASAPI virtual render lost ({err}); flushing & reporting error");
             // Advance generation on device loss so stale queued converted audio cannot replay on reconnect
-            let _ = shared.advance_generation(shared.current_mode());
+            let _ = shared.advance_generation(shared.current_mode(), true);
             {
                 let mut t = shared.telemetry.lock().unwrap();
                 t.last_playback_error = Some(format!(
@@ -1157,6 +1230,7 @@ fn run_render_session(
     shared
         .applied_generation
         .store(mixer.applied_generation(), Ordering::Release);
+    shared.flush_confirmed.store(true, Ordering::Release);
 
     audio_client
         .start_stream()
@@ -1173,6 +1247,7 @@ fn run_render_session(
             if gen != mixer.applied_generation() {
                 mixer.flush_all(enh_cons, conv_cons, mode, gen);
                 shared.applied_generation.store(gen, Ordering::Release);
+                shared.flush_confirmed.store(true, Ordering::Release);
             }
             continue;
         }
@@ -1199,6 +1274,9 @@ fn run_render_session(
         shared
             .applied_generation
             .store(mixer.applied_generation(), Ordering::Release);
+        if mixer.applied_generation() >= gen {
+            shared.flush_confirmed.store(true, Ordering::Release);
+        }
 
         if let Ok(mut t) = shared.telemetry.try_lock() {
             t.ringbuf_fill_ms = step.ringbuf_fill_ms;
@@ -1489,12 +1567,100 @@ mod tests {
         w.finalize().unwrap();
 
         let err = eng
-            .inject_audio_file(&tmp.to_string_lossy(), true, false)
+            .inject_audio_file(&tmp.to_string_lossy(), true, false, None)
             .unwrap_err();
         assert!(
             matches!(err, AudioError::RoutingConflict(_)),
             "expected RoutingConflict, got {err:?}"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn in_flight_inference_paused_across_mute_and_return_to_converted_is_rejected_while_new_take_succeeds() {
+        use std::sync::Barrier;
+
+        let eng = Arc::new(AudioEngine::new());
+        // Simulate running Converted mode at generation G1
+        let g1 = eng.shared.advance_generation(OutputMode::Converted, false);
+        eng.shared.applied_generation.store(g1, Ordering::Release);
+        eng.shared.flush_confirmed.store(true, Ordering::Release);
+
+        let b_start = Arc::new(Barrier::new(2));
+        let b_release = Arc::new(Barrier::new(2));
+
+        let eng_worker = Arc::clone(&eng);
+        let bs = Arc::clone(&b_start);
+        let br = Arc::clone(&b_release);
+        let inference_handle = thread::spawn(move || {
+            // Take captured at G1, then paused mid-inference
+            let captured_gen = g1;
+            bs.wait();
+            br.wait();
+            // Inference finishes AFTER mute -> back to Converted; attempts automatic injection with G1
+            eng_worker.validate_virtual_injection_gate(Some(captured_gen))
+        });
+
+        // Wait until worker is paused mid-inference
+        b_start.wait();
+
+        // User mutes (G2), then returns to Converted (G3)
+        let g2 = eng.shared.advance_generation(OutputMode::Muted, false);
+        eng.shared.applied_generation.store(g2, Ordering::Release);
+        let g3 = eng.shared.advance_generation(OutputMode::Converted, false);
+        eng.shared.applied_generation.store(g3, Ordering::Release);
+        eng.shared.flush_confirmed.store(true, Ordering::Release);
+
+        // Release paused stale inference -> MUST be rejected with StaleGeneration(G1 != G3)!
+        b_release.wait();
+        let stale_res = inference_handle.join().unwrap();
+        assert!(
+            matches!(
+                stale_res,
+                Err(AudioError::StaleGeneration { expected, current })
+                    if expected == g1 && current == g3
+            ),
+            "stale in-flight take MUST be rejected across mute->converted cycle, got {stale_res:?}"
+        );
+
+        // A new deliberate take at G3 (or explicit Replay with None) MUST pass the gate!
+        assert_eq!(eng.validate_virtual_injection_gate(Some(g3)).unwrap(), g3);
+        assert_eq!(eng.validate_virtual_injection_gate(None).unwrap(), g3);
+    }
+
+    #[test]
+    fn stalled_renderer_flush_timeout_fails_explicitly_and_blocks_virtual_transmission() {
+        let eng = AudioEngine::new();
+        let g1 = eng.shared.advance_generation(OutputMode::Converted, false);
+        eng.shared.applied_generation.store(g1, Ordering::Release);
+        eng.shared.flush_confirmed.store(true, Ordering::Release);
+
+        // Advance generation requiring render ack, while stalled renderer never updates applied_generation
+        let g2 = eng.shared.advance_generation(OutputMode::Converted, true);
+        let err = eng
+            .shared
+            .wait_for_render_ack(g2, Duration::from_millis(30))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AudioError::FlushTimeout { expected, applied } if expected == g2 && applied == g1
+            ),
+            "expected FlushTimeout, got {err:?}"
+        );
+
+        // While flush is unconfirmed, virtual transmission MUST stay blocked even for generation g2!
+        let blocked = eng.validate_virtual_injection_gate(Some(g2)).unwrap_err();
+        assert!(
+            matches!(blocked, AudioError::FlushTimeout { .. }),
+            "unconfirmed flush must keep virtual transmission disabled, got {blocked:?}"
+        );
+
+        // Once renderer acknowledges g2, transmission resumes cleanly
+        eng.shared.applied_generation.store(g2, Ordering::Release);
+        eng.shared
+            .wait_for_render_ack(g2, Duration::from_millis(30))
+            .unwrap();
+        assert_eq!(eng.validate_virtual_injection_gate(Some(g2)).unwrap(), g2);
     }
 }

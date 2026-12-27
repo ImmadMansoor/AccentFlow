@@ -318,11 +318,16 @@ pub enum DaemonCommand {
     },
     /// Discard an in-progress phrase capture without writing or transmitting.
     CancelPhraseCapture,
-    /// Phase 3 Live Phrase Mode: inject synthesized 24 kHz British/US audio into Virtual Mic &/or speakers
+    /// Phase 3 Live Phrase Mode: inject synthesized 24 kHz British/US audio into Virtual Mic &/or speakers.
+    /// `expected_generation`: when `Some(gen)`, the daemon rejects the injection if mute, mode change,
+    /// or device loss occurred since capture started (prevents stale in-flight turns from playing).
+    /// Explicit user Replay passes `None`.
     InjectAudioFile {
         wav_path: String,
         route_to_virtual: bool,
         preview_on_speakers: bool,
+        #[serde(default)]
+        expected_generation: Option<u64>,
     },
     Shutdown,
 }
@@ -335,6 +340,7 @@ pub enum DaemonResponse {
     Diagnostics(DiagnosticsReport),
     Telemetry(LiveTelemetry),
     DspConfig(DspConfig),
+    PhraseCaptureStarted { generation: u64 },
     Ok { message: String },
     Error { message: String },
 }
@@ -460,6 +466,10 @@ pub struct DubbedSegmentReport {
     pub target_end_sec: f32,
     pub actual_start_sec: f32,
     pub actual_end_sec: f32,
+    #[serde(default)]
+    pub actual_start_sample: usize,
+    #[serde(default)]
+    pub actual_end_sample: usize,
     pub raw_tts_sec: f32,
     pub stretch_ratio: f32,
     #[serde(default)]
