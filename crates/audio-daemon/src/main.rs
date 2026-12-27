@@ -225,6 +225,46 @@ fn handle_command(
                 },
             }
         }
+        DaemonCommand::StartLiveStreamTap => {
+            let guard = engine.lock().unwrap();
+            match guard.start_live_stream_tap() {
+                Ok(generation) => DaemonResponse::LiveTapStarted { generation },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonCommand::PollLiveStreamAudio => {
+            let guard = engine.lock().unwrap();
+            let (samples_48k, generation) = guard.poll_live_stream_audio();
+            DaemonResponse::LiveAudioChunk {
+                samples_48k,
+                generation,
+            }
+        }
+        DaemonCommand::StopLiveStreamTap => {
+            let guard = engine.lock().unwrap();
+            guard.stop_live_stream_tap();
+            DaemonResponse::Ok {
+                message: "Stopped live stream tap".into(),
+            }
+        }
+        DaemonCommand::PushConvertedPcm {
+            generation,
+            sample_rate,
+            samples,
+            is_final,
+        } => {
+            let guard = engine.lock().unwrap();
+            match guard.push_converted_pcm(generation, sample_rate, &samples, is_final) {
+                Ok(()) => DaemonResponse::Ok {
+                    message: "Queued streaming converted PCM".into(),
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         DaemonCommand::Shutdown => {
             engine.lock().unwrap().stop();
             shutdown.store(true, Ordering::SeqCst);

@@ -1,6 +1,7 @@
 pub mod audioseal;
 pub mod dubbing;
 pub mod htdemucs;
+pub mod live_vad;
 pub mod media;
 pub mod models;
 pub mod parakeet;
@@ -400,6 +401,93 @@ impl LivePhraseEngine {
         Ok(Self { asr, tts })
     }
 
+    /// Zero-WAV in-memory streaming conversion entry point (Fix C Experiment 1 & 3):
+    /// Shares the exact same Parakeet-TDT recognition, `normalize_for_tts`, and audited voice
+    /// selection as `convert_phrase_wav`, while streaming decoded 24 kHz Mimi PCM batches
+    /// incrementally via `on_pcm_chunk` as Flow-LM generates them!
+    pub fn convert_pcm_16k_streaming<F>(
+        &mut self,
+        samples_16k: &[f32],
+        voice_id: &str,
+        glossary: &[(String, String)],
+        mimi_batch_frames: usize,
+        mut on_pcm_chunk: F,
+    ) -> Result<StreamingPhraseMetrics, AiPipelineError>
+    where
+        F: FnMut(&[f32]),
+    {
+        let t_total = Instant::now();
+        let duration_sec = samples_16k.len() as f32 / media::ASR_SAMPLE_RATE as f32;
+        let chunk = vad::SpeechChunk {
+            start_sample: 0,
+            end_sample: samples_16k.len(),
+            start_sec: 0.0,
+            end_sec: duration_sec,
+        };
+
+        let t_asr = Instant::now();
+        let seg = self
+            .asr
+            .transcribe_chunk(1, &chunk, samples_16k, &default_watchwords())?;
+        let asr_ms = t_asr.elapsed().as_millis() as u64;
+
+        let transcript = seg.map(|s| s.text).unwrap_or_default();
+        if transcript.trim().is_empty() {
+            return Ok(StreamingPhraseMetrics {
+                transcript: String::new(),
+                normalized_text: String::new(),
+                voice_id: voice_id.to_string(),
+                asr_ms,
+                tts_first_chunk_ms: 0,
+                tts_total_ms: 0,
+                total_ms: t_total.elapsed().as_millis() as u64,
+                first_audio_from_start_ms: 0,
+                audio_samples_24k: 0,
+                audio_duration_sec: 0.0,
+            });
+        }
+
+        let t_tts = Instant::now();
+        let mut tts_first_chunk_ms: Option<u64> = None;
+        let mut first_audio_from_start_ms: Option<u64> = None;
+        let mut total_samples_24k = 0usize;
+
+        let normalized_text = self.tts.synthesize_streaming(
+            &transcript,
+            voice_id,
+            glossary,
+            mimi_batch_frames,
+            |pcm_24k| {
+                if tts_first_chunk_ms.is_none() {
+                    tts_first_chunk_ms = Some(t_tts.elapsed().as_millis() as u64);
+                    first_audio_from_start_ms = Some(t_total.elapsed().as_millis() as u64);
+                }
+                total_samples_24k += pcm_24k.len();
+                on_pcm_chunk(pcm_24k);
+            },
+        )?;
+
+        let tts_total_ms = t_tts.elapsed().as_millis() as u64;
+        let audio_duration_sec = total_samples_24k as f32 / POCKET_TTS_SAMPLE_RATE as f32;
+
+        Ok(StreamingPhraseMetrics {
+            transcript,
+            normalized_text,
+            voice_id: voice_id.to_string(),
+            asr_ms,
+            tts_first_chunk_ms: tts_first_chunk_ms.unwrap_or(tts_total_ms),
+            tts_total_ms,
+            total_ms: t_total.elapsed().as_millis() as u64,
+            first_audio_from_start_ms: first_audio_from_start_ms.unwrap_or(t_total.elapsed().as_millis() as u64),
+            audio_samples_24k: total_samples_24k,
+            audio_duration_sec,
+        })
+    }
+
+    pub fn tts_mut(&mut self) -> &mut PocketTtsEngine {
+        &mut self.tts
+    }
+
     pub fn convert_phrase_wav(
         &mut self,
         captured_wav_path: &Path,
@@ -407,58 +495,46 @@ impl LivePhraseEngine {
         voice_id: &str,
         glossary: &[(String, String)],
     ) -> Result<LivePhraseResult, AiPipelineError> {
-        let t_total = Instant::now();
         let decoded = load_media_as_16k_mono(captured_wav_path)?;
-        let chunk = vad::SpeechChunk {
-            start_sample: 0,
-            end_sample: decoded.samples_16k.len(),
-            start_sec: 0.0,
-            end_sec: decoded.duration_sec,
-        };
-
-        let t_asr = Instant::now();
-        let seg = self.asr.transcribe_chunk(
-            1,
-            &chunk,
+        let mut full_pcm_24k = Vec::new();
+        let m = self.convert_pcm_16k_streaming(
             &decoded.samples_16k,
-            &default_watchwords(),
+            voice_id,
+            glossary,
+            12,
+            |chunk| full_pcm_24k.extend_from_slice(chunk),
         )?;
-        let asr_ms = t_asr.elapsed().as_millis() as u64;
 
-        let transcript = seg.map(|s| s.text).unwrap_or_default();
-        if transcript.trim().is_empty() {
-            return Ok(LivePhraseResult {
-                transcript: String::new(),
-                normalized_text: String::new(),
-                voice_id: voice_id.to_string(),
-                asr_ms,
-                tts_ms: 0,
-                total_ms: t_total.elapsed().as_millis() as u64,
-                audio_duration_sec: 0.0,
-                wav_path: out_wav_path.to_string_lossy().to_string(),
-                playback_error: None,
-            });
+        if !m.transcript.trim().is_empty() {
+            write_wav_file(out_wav_path, &full_pcm_24k, POCKET_TTS_SAMPLE_RATE)?;
         }
 
-        let t_tts = Instant::now();
-        let (pcm_24k, normalized_text) = self.tts.synthesize(&transcript, voice_id, glossary)?;
-        let tts_ms = t_tts.elapsed().as_millis() as u64;
-
-        write_wav_file(out_wav_path, &pcm_24k, POCKET_TTS_SAMPLE_RATE)?;
-        let audio_duration_sec = pcm_24k.len() as f32 / POCKET_TTS_SAMPLE_RATE as f32;
-
         Ok(LivePhraseResult {
-            transcript,
-            normalized_text,
-            voice_id: voice_id.to_string(),
-            asr_ms,
-            tts_ms,
-            total_ms: t_total.elapsed().as_millis() as u64,
-            audio_duration_sec,
+            transcript: m.transcript,
+            normalized_text: m.normalized_text,
+            voice_id: m.voice_id,
+            asr_ms: m.asr_ms,
+            tts_ms: m.tts_total_ms,
+            total_ms: m.total_ms,
+            audio_duration_sec: m.audio_duration_sec,
             wav_path: out_wav_path.to_string_lossy().to_string(),
             playback_error: None,
         })
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamingPhraseMetrics {
+    pub transcript: String,
+    pub normalized_text: String,
+    pub voice_id: String,
+    pub asr_ms: u64,
+    pub tts_first_chunk_ms: u64,
+    pub tts_total_ms: u64,
+    pub total_ms: u64,
+    pub first_audio_from_start_ms: u64,
+    pub audio_samples_24k: usize,
+    pub audio_duration_sec: f32,
 }
 
 /// Formats edited Studio transcript segments into a standard SubRip (`.srt`) string.

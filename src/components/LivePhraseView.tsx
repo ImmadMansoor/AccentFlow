@@ -19,6 +19,7 @@ import { daemonApi, isTauriRuntime } from "../api";
 import {
   AUDITED_VOICES,
   type DownloadProgressEvent,
+  type HandsFreeClauseEvent,
   type LivePhraseResult,
   type LiveTelemetry,
   type ModelPackStatus,
@@ -53,6 +54,8 @@ export const LivePhraseView: React.FC<Props> = ({
 
   const [engineWarm, setEngineWarm] = useState(false);
   const [warming, setWarming] = useState(false);
+  const [handsFreeRunning, setHandsFreeRunning] = useState(false);
+  const [handsFreeClauses, setHandsFreeClauses] = useState<HandsFreeClauseEvent[]>([]);
   const [pttPhase, setPttPhase] = useState<PttPhase>("idle");
   const [switchingMode, setSwitchingMode] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -80,12 +83,14 @@ export const LivePhraseView: React.FC<Props> = ({
   const refreshState = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [st, warm] = await Promise.all([
+      const [st, warm, hf] = await Promise.all([
         daemonApi.getModelStatus(),
         daemonApi.isLivePhraseWarm(),
+        daemonApi.isHandsFreeLiveRunning(),
       ]);
       setModelStatus(st);
       setEngineWarm(warm);
+      setHandsFreeRunning(hf);
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -97,11 +102,35 @@ export const LivePhraseView: React.FC<Props> = ({
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
+    let unlistenDl: (() => void) | undefined;
+    let unlistenHf: (() => void) | undefined;
+    let unlistenHfErr: (() => void) | undefined;
     daemonApi.onDownloadProgress((ev) => setDlProgress(ev)).then((fn) => {
-      unlisten = fn;
+      unlistenDl = fn;
     });
-    return () => unlisten?.();
+    daemonApi
+      .onHandsFreeClause((ev) => {
+        setHandsFreeClauses((prev) => [ev, ...prev.slice(0, 11)]);
+        if (ev.playback_error) {
+          setErrorMsg(`Hands-free playback error: ${ev.playback_error}`);
+        }
+      })
+      .then((fn) => {
+        unlistenHf = fn;
+      });
+    daemonApi
+      .onHandsFreeError((msg) => {
+        setErrorMsg(`Hands-free error: ${msg}`);
+        setHandsFreeRunning(false);
+      })
+      .then((fn) => {
+        unlistenHfErr = fn;
+      });
+    return () => {
+      unlistenDl?.();
+      unlistenHf?.();
+      unlistenHfErr?.();
+    };
   }, []);
 
   const finalizeTake = useCallback(
@@ -234,6 +263,39 @@ export const LivePhraseView: React.FC<Props> = ({
       setErrorMsg(`Could not switch virtual cable to Converted mode: ${e}`);
     } finally {
       setSwitchingMode(false);
+    }
+  };
+
+  const handleToggleHandsFree = async () => {
+    if (!isTauriRuntime()) return;
+    setErrorMsg(null);
+    try {
+      if (handsFreeRunning) {
+        await daemonApi.stopHandsFreeLiveAccent();
+        setHandsFreeRunning(false);
+      } else {
+        if (routeToVirtual && telemetry.output_mode !== "converted") {
+          setErrorMsg(
+            "Switch Virtual Cable Output Mode to 'Converted Accent' before starting Hands-Free Live Mode."
+          );
+          return;
+        }
+        await daemonApi.startHandsFreeLiveAccent(
+          selectedVoice,
+          [
+            ["UPI", "U P I"],
+            ["K8s", "Kubernetes"],
+            ["lakh", "hundred thousand"],
+          ],
+          routeToVirtual,
+          previewOnSpeakers
+        );
+        setEngineWarm(true);
+        setHandsFreeRunning(true);
+      }
+    } catch (e) {
+      setErrorMsg(`Hands-Free toggle failed: ${e}`);
+      setHandsFreeRunning(false);
     }
   };
 
@@ -464,6 +526,21 @@ export const LivePhraseView: React.FC<Props> = ({
                 if focus is lost).
               </p>
             )}
+
+            <button
+              onClick={handleToggleHandsFree}
+              disabled={converting || (isTauriRuntime() && !modelStatus?.all_phase3_ready) || !engineRunning}
+              className={`mt-4 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                handsFreeRunning
+                  ? "border border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                  : "border border-cyan-500/35 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20"
+              }`}
+            >
+              <Radio className={`h-3.5 w-3.5 ${handsFreeRunning ? "animate-pulse text-emerald-400" : ""}`} />
+              {handsFreeRunning
+                ? "Stop Hands-Free Live Streaming (VAD + Mimi)"
+                : "Start Hands-Free Live Streaming (Beta • VAD Clauses)"}
+            </button>
           </div>
 
           {/* Exclusive Daemon Output Ownership Panel */}
@@ -661,6 +738,40 @@ export const LivePhraseView: React.FC<Props> = ({
               </span>
             </div>
           </div>
+
+          {/* Hands-Free Streaming Clause Log (Gate 2) */}
+          {handsFreeClauses.length > 0 && (
+            <div className="rounded-2xl border border-emerald-500/25 bg-[#111622] p-4">
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="text-sm font-semibold text-emerald-200">
+                  Hands-Free Live Stream Clauses (Mimi Batch=4)
+                </span>
+                {handsFreeClauses[0].backlog_warning && (
+                  <span className="rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                    Backlog +{handsFreeClauses[0].cumulative_backlog_sec.toFixed(1)}s — consider PTT
+                  </span>
+                )}
+              </div>
+              <div className="space-y-2">
+                {handsFreeClauses.slice(0, 6).map((c) => (
+                  <div
+                    key={`${c.clause_id}-${c.tts_total_ms}`}
+                    className="rounded-xl border border-slate-800 bg-[#0b0f19] px-3 py-2 text-xs"
+                  >
+                    <div className="font-medium text-slate-100">{c.transcript}</div>
+                    <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                      #{c.clause_id} ({c.split_reason}) • ASR {c.asr_ms}ms •{" "}
+                      <strong className="text-emerald-300">
+                        First audio {c.tts_first_chunk_ms}ms
+                      </strong>{" "}
+                      • Total TTS {c.tts_total_ms}ms • {c.input_duration_sec.toFixed(1)}s →{" "}
+                      {c.output_duration_sec.toFixed(1)}s
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Recent Converted Phrases */}
           <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-4">

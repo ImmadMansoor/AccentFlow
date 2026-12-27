@@ -329,6 +329,20 @@ pub enum DaemonCommand {
         #[serde(default)]
         expected_generation: Option<u64>,
     },
+    /// Gate 2 Hands-Free Live Mode: start tapping cleaned 48 kHz frames into a bounded IPC ring.
+    StartLiveStreamTap,
+    /// Gate 2 Hands-Free Live Mode: drain available cleaned 48 kHz frames for streaming Silero VAD.
+    PollLiveStreamAudio,
+    /// Gate 2 Hands-Free Live Mode: stop tapping live capture frames.
+    StopLiveStreamTap,
+    /// Gate 2 Streaming Playback: push a streaming PCM chunk (e.g. 4-frame 24 kHz Mimi batch) directly
+    /// through the daemon's persistent 24->48 kHz resampler and backpressured Converted ring.
+    PushConvertedPcm {
+        generation: u64,
+        sample_rate: u32,
+        samples: Vec<f32>,
+        is_final: bool,
+    },
     Shutdown,
 }
 
@@ -341,6 +355,8 @@ pub enum DaemonResponse {
     Telemetry(LiveTelemetry),
     DspConfig(DspConfig),
     PhraseCaptureStarted { generation: u64 },
+    LiveTapStarted { generation: u64 },
+    LiveAudioChunk { samples_48k: Vec<f32>, generation: u64 },
     Ok { message: String },
     Error { message: String },
 }
@@ -511,5 +527,23 @@ pub struct LivePhraseResult {
     pub audio_duration_sec: f32,
     pub wav_path: String,
     #[serde(default)]
+    pub playback_error: Option<String>,
+}
+
+/// Real-time telemetry event emitted per clause in Gate 2 Hands-Free Live Streaming Mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandsFreeClauseEvent {
+    pub clause_id: usize,
+    pub transcript: String,
+    pub normalized_text: String,
+    pub voice_id: String,
+    pub split_reason: String,
+    pub input_duration_sec: f32,
+    pub output_duration_sec: f32,
+    pub asr_ms: u64,
+    pub tts_first_chunk_ms: u64,
+    pub tts_total_ms: u64,
+    pub cumulative_backlog_sec: f32,
+    pub backlog_warning: bool,
     pub playback_error: Option<String>,
 }

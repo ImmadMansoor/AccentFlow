@@ -377,3 +377,19 @@ export interface LivePhraseResult {
   wav_path: string;
   playback_error: string | null;
 }
+
+export interface HandsFreeClauseEvent {
+  clause_id: number;
+  transcript: string;
+  normalized_text: string;
+  voice_id: string;
+  split_reason: string;
+  input_duration_sec: number;
+  output_duration_sec: number;
+  asr_ms: number;
+  tts_first_chunk_ms: number;
+  tts_total_ms: number;
+  cumulative_backlog_sec: number;
+  backlog_warning: boolean;
+  playback_error: string | null;
+}

@@ -233,35 +233,117 @@ impl PocketTtsEngine {
     }
 
     /// Synthesizes normalized English text into 24,000 Hz mono float32 PCM using an audited voice.
+    /// Studio default uses batch size 12 for maximum throughput.
     pub fn synthesize(
         &mut self,
         raw_text: &str,
         voice_id: &str,
         glossary: &[(String, String)],
     ) -> Result<(Vec<f32>, String), PocketTtsError> {
+        let mut full_audio = Vec::new();
+        let normalized =
+            self.synthesize_streaming(raw_text, voice_id, glossary, 12, |chunk_24k| {
+                full_audio.extend_from_slice(chunk_24k);
+            })?;
+        Ok((full_audio, normalized))
+    }
+
+    /// Stateful streaming synthesis (Fix C Experiment 3):
+    /// Decodes Mimi audio incrementally in bounded latent batches (`mimi_batch_frames`, e.g. 4 frames
+    /// = ~320 ms for live low-latency first audio, or 12 frames = ~960 ms for Studio) *during* the
+    /// Flow-LM autoregressive loop while preserving exact zero-copy `mimi_state_vals` across batches.
+    pub fn synthesize_streaming<F>(
+        &mut self,
+        raw_text: &str,
+        voice_id: &str,
+        glossary: &[(String, String)],
+        mimi_batch_frames: usize,
+        mut on_pcm_chunk: F,
+    ) -> Result<String, PocketTtsError>
+    where
+        F: FnMut(&[f32]),
+    {
         if lookup_audited_voice(voice_id).is_none() {
             return Err(PocketTtsError::VoiceNotAllowed(voice_id.to_string()));
         }
 
         let normalized = normalize_for_tts(raw_text, glossary);
         if normalized.trim().is_empty() {
-            return Ok((Vec::new(), normalized));
+            return Ok(normalized);
         }
 
         let base_voice_state = self.load_voice_state(voice_id)?;
         let chunks = self.split_into_chunks(&normalized)?;
-        let mut full_audio = Vec::new();
+        let batch_n = mimi_batch_frames.clamp(1, 24);
 
         for chunk in chunks {
             if chunk.trim().is_empty() {
                 continue;
             }
-            let mut pcm = self.synthesize_chunk(&base_voice_state, &chunk)?;
-            apply_onset_fade_in(&mut pcm);
-            full_audio.extend_from_slice(&pcm);
+            self.synthesize_chunk_streaming(&base_voice_state, &chunk, batch_n, &mut on_pcm_chunk)?;
         }
 
-        Ok((full_audio, normalized))
+        Ok(normalized)
+    }
+
+    /// Generates raw Flow-LM latent frames for a single text chunk (useful for comparing
+    /// different Mimi streaming batch sizes against the exact same latent sequence).
+    pub fn generate_chunk_latents(
+        &mut self,
+        raw_text: &str,
+        voice_id: &str,
+        glossary: &[(String, String)],
+    ) -> Result<(Vec<Vec<f32>>, String), PocketTtsError> {
+        if lookup_audited_voice(voice_id).is_none() {
+            return Err(PocketTtsError::VoiceNotAllowed(voice_id.to_string()));
+        }
+        let normalized = normalize_for_tts(raw_text, glossary);
+        if normalized.trim().is_empty() {
+            return Ok((Vec::new(), normalized));
+        }
+        let base_voice_state = self.load_voice_state(voice_id)?;
+        let chunks = self.split_into_chunks(&normalized)?;
+        let mut all_latents = Vec::new();
+        for chunk in chunks {
+            if chunk.trim().is_empty() {
+                continue;
+            }
+            self.run_flow_lm_for_chunk(&base_voice_state, &chunk, |lat| {
+                all_latents.push(lat);
+                Ok(())
+            })?;
+        }
+        Ok((all_latents, normalized))
+    }
+
+    /// Decodes a pre-generated latent sequence through stateful Mimi in batches of `mimi_batch_frames`,
+    /// emitting PCM incrementally via `on_pcm_chunk`.
+    pub fn decode_latents_streaming<F>(
+        &mut self,
+        latents: &[Vec<f32>],
+        mimi_batch_frames: usize,
+        mut on_pcm_chunk: F,
+    ) -> Result<(), PocketTtsError>
+    where
+        F: FnMut(&[f32]),
+    {
+        if latents.is_empty() {
+            return Ok(());
+        }
+        let batch_n = mimi_batch_frames.clamp(1, 24);
+        let mut mimi_state_vals = self.init_mimi_state()?;
+        let mut first_emitted = true;
+        for batch in latents.chunks(batch_n) {
+            let mut pcm = self.run_mimi_batch(batch, &mut mimi_state_vals)?;
+            if first_emitted {
+                apply_onset_fade_in(&mut pcm);
+                first_emitted = false;
+            }
+            if !pcm.is_empty() {
+                on_pcm_chunk(&pcm);
+            }
+        }
+        Ok(())
     }
 
     fn load_voice_state(
@@ -429,11 +511,78 @@ impl PocketTtsEngine {
         Ok(chunks)
     }
 
-    fn synthesize_chunk(
+    fn init_mimi_state(&self) -> Result<HashMap<String, DynValue>, PocketTtsError> {
+        let mut mimi_state_vals: HashMap<String, DynValue> =
+            HashMap::with_capacity(self.meta.mimi_state_manifest.len());
+        for entry in &self.meta.mimi_state_manifest {
+            mimi_state_vals.insert(
+                entry.input_name.clone(),
+                StateTensor::from_manifest(entry).to_dyn_value()?,
+            );
+        }
+        Ok(mimi_state_vals)
+    }
+
+    fn run_mimi_batch(
+        &mut self,
+        batch: &[Vec<f32>],
+        mimi_state_vals: &mut HashMap<String, DynValue>,
+    ) -> Result<Vec<f32>, PocketTtsError> {
+        let frames_n = batch.len();
+        let latent_dim = self.meta.latent_dim;
+        let mut flat = Vec::with_capacity(frames_n * latent_dim);
+        for frame in batch {
+            flat.extend_from_slice(frame);
+        }
+
+        let mut inputs: Vec<(String, DynValue)> =
+            Vec::with_capacity(self.meta.mimi_state_manifest.len() + 1);
+        let lat_val = Tensor::from_array((vec![1_i64, frames_n as i64, latent_dim as i64], flat))
+            .map_err(|e| PocketTtsError::Ort(e.to_string()))?
+            .into_dyn();
+        inputs.push(("latent".into(), lat_val));
+        for entry in &self.meta.mimi_state_manifest {
+            if let Some(st_val) = mimi_state_vals.remove(&entry.input_name) {
+                inputs.push((entry.input_name.clone(), st_val));
+            }
+        }
+
+        let mut outputs = self
+            .mimi_decoder
+            .run(inputs)
+            .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+        let (_, pcm) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+        let chunk_out: Vec<f32> = pcm
+            .iter()
+            .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+            .collect();
+
+        for entry in &self.meta.mimi_state_manifest {
+            if let Some(next_val) = outputs.remove(&entry.output_name) {
+                mimi_state_vals.insert(entry.input_name.clone(), next_val);
+            }
+        }
+        Ok(chunk_out)
+    }
+
+    fn synthesize_chunk_streaming<F>(
         &mut self,
         initial_voice_state: &HashMap<String, StateTensor>,
         chunk_text: &str,
-    ) -> Result<Vec<f32>, PocketTtsError> {
+        mimi_batch_frames: usize,
+        on_pcm_chunk: &mut F,
+    ) -> Result<(), PocketTtsError>
+    where
+        F: FnMut(&[f32]),
+    {
+        let mut mimi_state_vals = self.init_mimi_state()?;
+        let mut pending: Vec<Vec<f32>> = Vec::with_capacity(mimi_batch_frames);
+        let mut first_emitted = true;
+
+        // Run Flow-LM step-by-step and flush Mimi immediately every `mimi_batch_frames` latents!
+        // Note: We run the Flow-LM steps directly here so `self.mimi_decoder` can borrow `&mut self` cleanly.
         let (prepared, guess) = self.prepare_prompt(chunk_text);
         let frames_after_eos = self
             .meta
@@ -448,13 +597,13 @@ impl PocketTtsEngine {
             .map(|id| id as i64)
             .collect();
         if token_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
-        // 1. Run text_conditioner: token_ids [1, L] -> text_embeddings [1, L, conditioning_dim]
         let (text_emb_data, text_emb_shape) = {
-            let tok_tensor = Tensor::from_array((vec![1_i64, token_ids.len() as i64], token_ids.clone()))
-                .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+            let tok_tensor =
+                Tensor::from_array((vec![1_i64, token_ids.len() as i64], token_ids.clone()))
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
             let out = self
                 .text_conditioner
                 .run(ort::inputs!["token_ids" => tok_tensor])
@@ -469,7 +618,6 @@ impl PocketTtsEngine {
             (data.to_vec(), dims)
         };
 
-        // 2. Text conditioning step through flow_lm_main (ZERO-COPY DynValue state passing!)
         let latent_dim = self.meta.latent_dim;
         let cond_dim = self.meta.conditioning_dim;
 
@@ -478,7 +626,9 @@ impl PocketTtsEngine {
         for entry in &self.meta.flow_lm_state_manifest {
             let v = initial_voice_state
                 .get(&entry.input_name)
-                .ok_or_else(|| PocketTtsError::Ort(format!("Missing flow state {}", entry.input_name)))?
+                .ok_or_else(|| {
+                    PocketTtsError::Ort(format!("Missing flow state {}", entry.input_name))
+                })?
                 .to_dyn_value()?;
             flow_state_vals.insert(entry.input_name.clone(), v);
         }
@@ -486,9 +636,10 @@ impl PocketTtsEngine {
         {
             let mut inputs: Vec<(String, DynValue)> =
                 Vec::with_capacity(self.meta.flow_lm_state_manifest.len() + 2);
-            let empty_seq = Tensor::from_array((vec![1_i64, 0, latent_dim as i64], Vec::<f32>::new()))
-                .map_err(|e| PocketTtsError::Ort(e.to_string()))?
-                .into_dyn();
+            let empty_seq =
+                Tensor::from_array((vec![1_i64, 0, latent_dim as i64], Vec::<f32>::new()))
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?
+                    .into_dyn();
             let txt_val = Tensor::from_array((text_emb_shape, text_emb_data))
                 .map_err(|e| PocketTtsError::Ort(e.to_string()))?
                 .into_dyn();
@@ -510,7 +661,6 @@ impl PocketTtsEngine {
             }
         }
 
-        // 3. Autoregressive Flow-LM generation loop (ZERO-COPY KV-cache handoff!)
         let max_gen_sec = (token_ids.len() as f32 / TOKENS_PER_SEC_ESTIMATE) + GEN_SECONDS_PADDING;
         let frame_limit = ((max_gen_sec * self.meta.frame_rate).ceil() as usize).clamp(16, 400);
         let dt = 1.0_f32 / (self.lsd_steps as f32);
@@ -519,18 +669,19 @@ impl PocketTtsEngine {
 
         let mut curr_latent = vec![f32::NAN; latent_dim];
         let mut eos_step: Option<usize> = None;
-        let mut generated_latents: Vec<Vec<f32>> = Vec::with_capacity(frame_limit);
 
         for step in 0..frame_limit {
             let (cond_data, cond_shape, eos_logit) = {
                 let mut inputs: Vec<(String, DynValue)> =
                     Vec::with_capacity(self.meta.flow_lm_state_manifest.len() + 2);
-                let seq_val = Tensor::from_array((vec![1_i64, 1, latent_dim as i64], curr_latent.clone()))
-                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?
-                    .into_dyn();
-                let empty_txt = Tensor::from_array((vec![1_i64, 0, cond_dim as i64], Vec::<f32>::new()))
-                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?
-                    .into_dyn();
+                let seq_val =
+                    Tensor::from_array((vec![1_i64, 1, latent_dim as i64], curr_latent.clone()))
+                        .map_err(|e| PocketTtsError::Ort(e.to_string()))?
+                        .into_dyn();
+                let empty_txt =
+                    Tensor::from_array((vec![1_i64, 0, cond_dim as i64], Vec::<f32>::new()))
+                        .map_err(|e| PocketTtsError::Ort(e.to_string()))?
+                        .into_dyn();
                 inputs.push(("sequence".into(), seq_val));
                 inputs.push(("text_embeddings".into(), empty_txt));
                 for entry in &self.meta.flow_lm_state_manifest {
@@ -570,7 +721,6 @@ impl PocketTtsEngine {
                 }
             }
 
-            // Sample initial noise x ~ N(0, sqrt(temperature)) via Box-Muller
             let mut x = vec![0.0_f32; latent_dim];
             if std_dev > 0.0 {
                 let mut i = 0;
@@ -587,7 +737,6 @@ impl PocketTtsEngine {
                 }
             }
 
-            // Flow integration steps (lsd_steps = 1 by default)
             for j in 0..self.lsd_steps {
                 let s_val = (j as f32) / (self.lsd_steps as f32);
                 let t_val = s_val + dt;
@@ -618,60 +767,234 @@ impl PocketTtsEngine {
             }
 
             curr_latent = x.clone();
-            generated_latents.push(x);
-        }
+            pending.push(x);
 
-        if generated_latents.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // 4. Decode latents through Mimi decoder in chunks of 12 frames (ZERO-COPY DynValue handoff!)
-        let mut mimi_state_vals: HashMap<String, DynValue> =
-            HashMap::with_capacity(self.meta.mimi_state_manifest.len());
-        for entry in &self.meta.mimi_state_manifest {
-            mimi_state_vals.insert(
-                entry.input_name.clone(),
-                StateTensor::from_manifest(entry).to_dyn_value()?,
-            );
-        }
-        let mut audio_out = Vec::with_capacity(generated_latents.len() * self.meta.samples_per_frame);
-
-        for batch in generated_latents.chunks(12) {
-            let frames_n = batch.len();
-            let mut flat = Vec::with_capacity(frames_n * latent_dim);
-            for frame in batch {
-                flat.extend_from_slice(frame);
+            // Emit stateful Mimi PCM as soon as a bounded batch of latents is ready!
+            if pending.len() >= mimi_batch_frames {
+                let mut pcm = self.run_mimi_batch(&pending, &mut mimi_state_vals)?;
+                pending.clear();
+                if first_emitted {
+                    apply_onset_fade_in(&mut pcm);
+                    first_emitted = false;
+                }
+                if !pcm.is_empty() {
+                    on_pcm_chunk(&pcm);
+                }
             }
+        }
 
+        // Flush final partial latent batch once at EOS
+        if !pending.is_empty() {
+            let mut pcm = self.run_mimi_batch(&pending, &mut mimi_state_vals)?;
+            pending.clear();
+            if first_emitted {
+                apply_onset_fade_in(&mut pcm);
+            }
+            if !pcm.is_empty() {
+                on_pcm_chunk(&pcm);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn run_flow_lm_for_chunk<F>(
+        &mut self,
+        initial_voice_state: &HashMap<String, StateTensor>,
+        chunk_text: &str,
+        mut on_latent: F,
+    ) -> Result<(), PocketTtsError>
+    where
+        F: FnMut(Vec<f32>) -> Result<(), PocketTtsError>,
+    {
+        let (prepared, guess) = self.prepare_prompt(chunk_text);
+        let frames_after_eos = self
+            .meta
+            .model_recommended_frames_after_eos
+            .unwrap_or(guess + 2);
+
+        let token_ids: Vec<i64> = self
+            .tokenizer
+            .encode(&prepared)
+            .map_err(|e| PocketTtsError::Tokenizer(e.to_string()))?
+            .into_iter()
+            .map(|id| id as i64)
+            .collect();
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+
+        let (text_emb_data, text_emb_shape) = {
+            let tok_tensor =
+                Tensor::from_array((vec![1_i64, token_ids.len() as i64], token_ids.clone()))
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+            let out = self
+                .text_conditioner
+                .run(ort::inputs!["token_ids" => tok_tensor])
+                .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+            let (shape, data) = out[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+            let mut dims: Vec<i64> = shape.iter().copied().collect();
+            if dims.len() == 2 {
+                dims.insert(0, 1);
+            }
+            (data.to_vec(), dims)
+        };
+
+        let latent_dim = self.meta.latent_dim;
+        let cond_dim = self.meta.conditioning_dim;
+
+        let mut flow_state_vals: HashMap<String, DynValue> =
+            HashMap::with_capacity(self.meta.flow_lm_state_manifest.len());
+        for entry in &self.meta.flow_lm_state_manifest {
+            let v = initial_voice_state
+                .get(&entry.input_name)
+                .ok_or_else(|| {
+                    PocketTtsError::Ort(format!("Missing flow state {}", entry.input_name))
+                })?
+                .to_dyn_value()?;
+            flow_state_vals.insert(entry.input_name.clone(), v);
+        }
+
+        {
             let mut inputs: Vec<(String, DynValue)> =
-                Vec::with_capacity(self.meta.mimi_state_manifest.len() + 1);
-            let lat_val = Tensor::from_array((vec![1_i64, frames_n as i64, latent_dim as i64], flat))
+                Vec::with_capacity(self.meta.flow_lm_state_manifest.len() + 2);
+            let empty_seq =
+                Tensor::from_array((vec![1_i64, 0, latent_dim as i64], Vec::<f32>::new()))
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?
+                    .into_dyn();
+            let txt_val = Tensor::from_array((text_emb_shape, text_emb_data))
                 .map_err(|e| PocketTtsError::Ort(e.to_string()))?
                 .into_dyn();
-            inputs.push(("latent".into(), lat_val));
-            for entry in &self.meta.mimi_state_manifest {
-                if let Some(st_val) = mimi_state_vals.remove(&entry.input_name) {
+            inputs.push(("sequence".into(), empty_seq));
+            inputs.push(("text_embeddings".into(), txt_val));
+            for entry in &self.meta.flow_lm_state_manifest {
+                if let Some(st_val) = flow_state_vals.remove(&entry.input_name) {
                     inputs.push((entry.input_name.clone(), st_val));
                 }
             }
-
             let mut outputs = self
-                .mimi_decoder
+                .flow_lm_main
                 .run(inputs)
                 .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
-            let (_, pcm) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
-            audio_out.extend(pcm.iter().map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }));
-
-            for entry in &self.meta.mimi_state_manifest {
+            for entry in &self.meta.flow_lm_state_manifest {
                 if let Some(next_val) = outputs.remove(&entry.output_name) {
-                    mimi_state_vals.insert(entry.input_name.clone(), next_val);
+                    flow_state_vals.insert(entry.input_name.clone(), next_val);
                 }
             }
         }
 
-        Ok(audio_out)
+        let max_gen_sec = (token_ids.len() as f32 / TOKENS_PER_SEC_ESTIMATE) + GEN_SECONDS_PADDING;
+        let frame_limit = ((max_gen_sec * self.meta.frame_rate).ceil() as usize).clamp(16, 400);
+        let dt = 1.0_f32 / (self.lsd_steps as f32);
+        let std_dev = self.temperature.max(0.0).sqrt();
+        let mut rng = rand::rng();
+
+        let mut curr_latent = vec![f32::NAN; latent_dim];
+        let mut eos_step: Option<usize> = None;
+
+        for step in 0..frame_limit {
+            let (cond_data, cond_shape, eos_logit) = {
+                let mut inputs: Vec<(String, DynValue)> =
+                    Vec::with_capacity(self.meta.flow_lm_state_manifest.len() + 2);
+                let seq_val =
+                    Tensor::from_array((vec![1_i64, 1, latent_dim as i64], curr_latent.clone()))
+                        .map_err(|e| PocketTtsError::Ort(e.to_string()))?
+                        .into_dyn();
+                let empty_txt =
+                    Tensor::from_array((vec![1_i64, 0, cond_dim as i64], Vec::<f32>::new()))
+                        .map_err(|e| PocketTtsError::Ort(e.to_string()))?
+                        .into_dyn();
+                inputs.push(("sequence".into(), seq_val));
+                inputs.push(("text_embeddings".into(), empty_txt));
+                for entry in &self.meta.flow_lm_state_manifest {
+                    if let Some(st_val) = flow_state_vals.remove(&entry.input_name) {
+                        inputs.push((entry.input_name.clone(), st_val));
+                    }
+                }
+                let mut outputs = self
+                    .flow_lm_main
+                    .run(inputs)
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+
+                let (c_shape, c_data) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+                let (_e_shape, e_data) = outputs[1]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+                let eos = e_data.first().copied().unwrap_or(-10.0);
+                let c_dims: Vec<i64> = c_shape.iter().copied().collect();
+                let c_vec = c_data.to_vec();
+
+                for entry in &self.meta.flow_lm_state_manifest {
+                    if let Some(next_val) = outputs.remove(&entry.output_name) {
+                        flow_state_vals.insert(entry.input_name.clone(), next_val);
+                    }
+                }
+                (c_vec, c_dims, eos)
+            };
+
+            if eos_logit > -4.0 && eos_step.is_none() {
+                eos_step = Some(step);
+            }
+            if let Some(es) = eos_step {
+                if step >= es + frames_after_eos {
+                    break;
+                }
+            }
+
+            let mut x = vec![0.0_f32; latent_dim];
+            if std_dev > 0.0 {
+                let mut i = 0;
+                while i < latent_dim {
+                    let u1: f32 = rng.random::<f32>().clamp(1e-7, 1.0 - 1e-7);
+                    let u2: f32 = rng.random::<f32>();
+                    let r = (-2.0 * u1.ln()).sqrt() * std_dev;
+                    let theta = 2.0 * PI * u2;
+                    x[i] = r * theta.cos();
+                    if i + 1 < latent_dim {
+                        x[i + 1] = r * theta.sin();
+                    }
+                    i += 2;
+                }
+            }
+
+            for j in 0..self.lsd_steps {
+                let s_val = (j as f32) / (self.lsd_steps as f32);
+                let t_val = s_val + dt;
+                let c_t = Tensor::from_array((cond_shape.clone(), cond_data.clone()))
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+                let s_t = Tensor::from_array((vec![1_i64, 1], vec![s_val]))
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+                let t_t = Tensor::from_array((vec![1_i64, 1], vec![t_val]))
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+                let x_t = Tensor::from_array((vec![1_i64, latent_dim as i64], x.clone()))
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+
+                let f_out = self
+                    .flow_lm_flow
+                    .run(ort::inputs![
+                        "c" => c_t,
+                        "s" => s_t,
+                        "t" => t_t,
+                        "x" => x_t,
+                    ])
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+                let (_, flow_data) = f_out[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| PocketTtsError::Ort(e.to_string()))?;
+                for k in 0..latent_dim {
+                    x[k] += flow_data[k] * dt;
+                }
+            }
+
+            curr_latent = x.clone();
+            on_latent(x)?;
+        }
+
+        Ok(())
     }
 }
 

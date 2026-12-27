@@ -7,6 +7,7 @@ import type {
   DspConfig,
   DubExportFormat,
   DubProgressEvent,
+  HandsFreeClauseEvent,
   LivePhraseResult,
   LiveTelemetry,
   ModelPackStatus,
@@ -123,4 +124,23 @@ export const daemonApi = {
       routeToVirtual,
       previewOnSpeakers,
     }),
+  // Gate 2 Hands-Free Live Streaming Mode (Silero VAD Clauses + Stateful Mimi Streaming)
+  startHandsFreeLiveAccent: (
+    voiceId: string,
+    glossary: [string, string][],
+    routeToVirtual: boolean,
+    previewOnSpeakers: boolean
+  ) =>
+    invoke<boolean>("start_handsfree_live_accent", {
+      voiceId,
+      glossary,
+      routeToVirtual,
+      previewOnSpeakers,
+    }),
+  stopHandsFreeLiveAccent: () => invoke<boolean>("stop_handsfree_live_accent"),
+  isHandsFreeLiveRunning: () => invoke<boolean>("is_handsfree_live_running"),
+  onHandsFreeClause: (cb: (ev: HandsFreeClauseEvent) => void): Promise<UnlistenFn> =>
+    listen<HandsFreeClauseEvent>("handsfree-live-event", (e) => cb(e.payload)),
+  onHandsFreeError: (cb: (msg: string) => void): Promise<UnlistenFn> =>
+    listen<string>("handsfree-live-error", (e) => cb(e.payload)),
 };

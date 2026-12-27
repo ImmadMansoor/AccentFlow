@@ -32,6 +32,8 @@ const MAX_PHRASE_CAPTURE_SAMPLES: usize = CANONICAL_SAMPLE_RATE as usize * MAX_P
 
 /// Bounded capacity of the off-realtime Studio WAV writer channel (256 * 10 ms = 2.56 s disk stall headroom).
 const WAV_WRITER_QUEUE_FRAMES: usize = 256;
+/// Bounded capacity of the Gate 2 Hands-Free live capture tap ring (4 s @ 48 kHz = 192,000 samples).
+const LIVE_TAP_MAX_SAMPLES: usize = CANONICAL_SAMPLE_RATE as usize * 4;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -99,6 +101,8 @@ struct SharedState {
     mic_test_capture: Mutex<Option<MicTestBuffer>>,
     last_mic_test_audio: Mutex<Vec<f32>>,
     phrase_capture: Mutex<Option<Vec<f32>>>,
+    live_tap_buf: Mutex<Option<VecDeque<f32>>>,
+    converted_stream_resampler: Mutex<Option<(u64, u32, StreamingToCanonicalResampler)>>,
 }
 
 impl SharedState {
@@ -200,6 +204,8 @@ impl AudioEngine {
                 mic_test_capture: Mutex::new(None),
                 last_mic_test_audio: Mutex::new(Vec::new()),
                 phrase_capture: Mutex::new(None),
+                live_tap_buf: Mutex::new(None),
+                converted_stream_resampler: Mutex::new(None),
             }),
             capture_stop: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
@@ -424,6 +430,8 @@ impl AudioEngine {
         self.stop_render_cluster();
         let _ = self.stop_recording();
         *self.shared.phrase_capture.lock().unwrap() = None;
+        *self.shared.live_tap_buf.lock().unwrap() = None;
+        *self.shared.converted_stream_resampler.lock().unwrap() = None;
 
         let mut t = self.shared.telemetry.lock().unwrap();
         t.status = EngineStatus::Stopped;
@@ -567,6 +575,8 @@ impl AudioEngine {
     /// Discard an in-progress phrase capture without writing or transmitting.
     pub fn cancel_phrase_capture(&self) {
         *self.shared.phrase_capture.lock().unwrap() = None;
+        *self.shared.live_tap_buf.lock().unwrap() = None;
+        *self.shared.converted_stream_resampler.lock().unwrap() = None;
         let mut t = self.shared.telemetry.lock().unwrap();
         t.phrase_capturing = false;
         t.phrase_capture_seconds = 0.0;
@@ -595,6 +605,106 @@ impl AudioEngine {
         rec.finalize()
             .map_err(|e| AudioError::Recorder(e.to_string()))?;
         Ok(samples.len())
+    }
+
+    /// Gate 2 Hands-Free Live Mode: start tapping cleaned 48 kHz frames into a bounded IPC ring.
+    pub fn start_live_stream_tap(&self) -> Result<u64, AudioError> {
+        {
+            let t = self.shared.telemetry.lock().unwrap();
+            if t.status != EngineStatus::Running {
+                return Err(AudioError::NotRunning);
+            }
+        }
+        *self.shared.live_tap_buf.lock().unwrap() = Some(VecDeque::with_capacity(48_000));
+        Ok(self.shared.current_generation())
+    }
+
+    /// Gate 2 Hands-Free Live Mode: drain available cleaned 48 kHz frames (up to 4800 = 100 ms per poll).
+    pub fn poll_live_stream_audio(&self) -> (Vec<f32>, u64) {
+        let gen = self.shared.current_generation();
+        let mut guard = self.shared.live_tap_buf.lock().unwrap();
+        let Some(ref mut q) = *guard else {
+            return (Vec::new(), gen);
+        };
+        let take = q.len().min(4800);
+        let samples: Vec<f32> = q.drain(..take).collect();
+        (samples, gen)
+    }
+
+    /// Gate 2 Hands-Free Live Mode: stop tapping live capture frames and clear persistent resampler.
+    pub fn stop_live_stream_tap(&self) {
+        *self.shared.live_tap_buf.lock().unwrap() = None;
+        *self.shared.converted_stream_resampler.lock().unwrap() = None;
+    }
+
+    /// Gate 2 Streaming Playback: push a streaming PCM chunk (e.g. 4-frame 24 kHz Mimi batch)
+    /// through a persistent stateful 24→48 kHz resampler into the exclusive backpressured Converted queue.
+    pub fn push_converted_pcm(
+        &self,
+        generation: u64,
+        sample_rate: u32,
+        samples: &[f32],
+        is_final: bool,
+    ) -> Result<(), AudioError> {
+        let job_generation = self.validate_virtual_injection_gate(Some(generation))?;
+        let cluster = self.render_cluster.as_ref().ok_or_else(|| {
+            let msg = "Virtual render session is not active. Switch Virtual Cable to Converted mode first.".to_string();
+            self.shared.telemetry.lock().unwrap().last_playback_error = Some(msg.clone());
+            AudioError::DeviceNotFound(msg)
+        })?;
+
+        let mut samples_48k = Vec::with_capacity(
+            ((samples.len() as f64 * CANONICAL_SAMPLE_RATE as f64) / sample_rate.max(1) as f64)
+                .ceil() as usize
+                + 512,
+        );
+
+        {
+            let mut slot = self.shared.converted_stream_resampler.lock().unwrap();
+            let needs_new = match slot.as_ref() {
+                Some((g, sr, _)) => *g != job_generation || *sr != sample_rate,
+                None => true,
+            };
+            if needs_new {
+                let r = StreamingToCanonicalResampler::new(sample_rate)
+                    .map_err(AudioError::Resampler)?;
+                *slot = Some((job_generation, sample_rate, r));
+            }
+            if is_final {
+                if let Some((_, _, mut r)) = slot.take() {
+                    if !samples.is_empty() {
+                        r.push(samples, &mut samples_48k)
+                            .map_err(AudioError::Resampler)?;
+                    }
+                    r.finish(&mut samples_48k)
+                        .map_err(AudioError::Resampler)?;
+                }
+            } else if let Some((_, _, ref mut r)) = slot.as_mut() {
+                if !samples.is_empty() {
+                    r.push(samples, &mut samples_48k)
+                        .map_err(AudioError::Resampler)?;
+                }
+            }
+        }
+
+        if samples_48k.is_empty() {
+            return Ok(());
+        }
+
+        // Re-check generation right before queueing
+        let _ = self.validate_virtual_injection_gate(Some(generation))?;
+        cluster
+            .converted_tx
+            .try_send(ConvertedJob {
+                generation: job_generation,
+                samples_48k,
+            })
+            .map_err(|e| {
+                let msg = format!("Converted streaming queue busy/closed: {e}");
+                self.shared.telemetry.lock().unwrap().last_playback_error = Some(msg.clone());
+                AudioError::Wasapi(msg)
+            })?;
+        Ok(())
     }
 
     /// Validates whether a virtual injection is permitted for `expected_generation` under the
@@ -1057,6 +1167,16 @@ fn run_capture_session(
                     let secs = buf.len() as f32 / CANONICAL_SAMPLE_RATE as f32;
                     let capped = buf.len() >= MAX_PHRASE_CAPTURE_SAMPLES;
                     phrase_secs_opt = Some((secs, capped));
+                }
+            }
+
+            // Tap cleaned 48 kHz frames for Gate 2 Hands-Free Live Streaming Mode (bounded, non-blocking)
+            if let Ok(mut tap_guard) = shared.live_tap_buf.try_lock() {
+                if let Some(ref mut q) = *tap_guard {
+                    while q.len() + RNNOISE_FRAME_SIZE > LIVE_TAP_MAX_SAMPLES {
+                        q.pop_front();
+                    }
+                    q.extend(frame_480.iter().copied());
                 }
             }
 
