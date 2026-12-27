@@ -1,27 +1,30 @@
+mod handsfree;
+
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use accentflow_ai::live_vad::{LiveVadConfig, StreamingSileroVad};
-use accentflow_ai::media::ASR_SAMPLE_RATE;
 use accentflow_ai::models::{
     default_models_dir, download_audioseal_addon, download_core_model_pack,
     download_htdemucs_addon, inspect_model_pack, silero_vad_path,
 };
 use accentflow_ai::pocket_tts::POCKET_TTS_SAMPLE_RATE;
-use accentflow_ai::resample::StreamingSincResampler;
 use accentflow_ai::runtime::ensure_ort_initialized;
 use accentflow_ai::text_norm::normalize_for_tts;
 use accentflow_ai::{
     dub_studio_segments, export_segments_to_srt, transcribe_media_file, LivePhraseEngine,
+    StreamingPhraseMetrics,
 };
 use accentflow_protocol::{
     DaemonCommand, DaemonResponse, DeviceList, DiagnosticsReport, DspConfig, DubExportFormat,
-    HandsFreeClauseEvent, LivePhraseResult, LiveTelemetry, ModelPackStatus, OutputMode,
-    StudioDubResult, StudioTranscript, TranscriptSegment, VideoOverrunPolicy,
-    CANONICAL_SAMPLE_RATE, DAEMON_PIPE_NAME,
+    HandsFreeLifecycleState, LivePhraseResult, LiveTelemetry, ModelPackStatus, OutputMode,
+    StudioDubResult, StudioTranscript, TranscriptSegment, VideoOverrunPolicy, DAEMON_PIPE_NAME,
+};
+use handsfree::{
+    default_downsampler_factory, BoxFuture, HandsFreeBackend, HandsFreeController,
+    HandsFreeConverter, HandsFreeEvent, HandsFreeEventSink, HandsFreeStartConfig, PollAudioResult,
 };
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -385,9 +388,146 @@ struct LivePhraseState {
     /// Daemon output generation token captured when `live_phrase_ptt_start` began.
     /// Sent back on automatic PTT injection so takes paused across mute/mode-change/device-loss are rejected.
     active_take_generation: Mutex<Option<u64>>,
-    /// Gate 2 Hands-Free Live Streaming loop stop flag.
-    handsfree_stop: Arc<AtomicBool>,
-    handsfree_running: Arc<AtomicBool>,
+    /// Gate 2 Hands-Free Live Streaming serialized lifecycle controller.
+    handsfree: Arc<HandsFreeController>,
+}
+
+struct DaemonHandsFreeBackend;
+
+impl HandsFreeBackend for DaemonHandsFreeBackend {
+    fn start_tap(&self, allow_when_muted: bool) -> BoxFuture<'_, Result<u64, String>> {
+        Box::pin(async move {
+            match send_to_daemon(DaemonCommand::StartLiveStreamTap { allow_when_muted }).await? {
+                DaemonResponse::LiveTapStarted { generation } => Ok(generation),
+                DaemonResponse::Error { message } => Err(message),
+                _ => Err("Unexpected response to StartLiveStreamTap".into()),
+            }
+        })
+    }
+
+    fn stop_tap(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            match send_to_daemon(DaemonCommand::StopLiveStreamTap).await? {
+                DaemonResponse::Ok { .. } => Ok(()),
+                DaemonResponse::Error { message } => Err(message),
+                _ => Err("Unexpected response to StopLiveStreamTap".into()),
+            }
+        })
+    }
+
+    fn poll_audio(&self) -> BoxFuture<'_, Result<PollAudioResult, String>> {
+        Box::pin(async move {
+            match send_raw_once(&DaemonCommand::PollLiveStreamAudio).await? {
+                DaemonResponse::LiveAudioChunk {
+                    samples_48k,
+                    generation,
+                    tap_active,
+                    dropped_blocks,
+                } => Ok(PollAudioResult {
+                    samples_48k,
+                    generation,
+                    tap_active,
+                    dropped_blocks,
+                }),
+                DaemonResponse::Error { message } => Err(message),
+                _ => Err("Unexpected response to PollLiveStreamAudio".into()),
+            }
+        })
+    }
+
+    fn push_converted_pcm(
+        &self,
+        generation: u64,
+        sample_rate: u32,
+        samples: Vec<f32>,
+        is_final: bool,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            match send_raw_once(&DaemonCommand::PushConvertedPcm {
+                generation,
+                sample_rate,
+                samples,
+                is_final,
+            })
+            .await?
+            {
+                DaemonResponse::Ok { .. } => Ok(()),
+                DaemonResponse::Error { message } => Err(message),
+                _ => Err("Unexpected response to PushConvertedPcm".into()),
+            }
+        })
+    }
+
+    fn play_local_preview(&self, pcm_24k: Vec<f32>) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let prev_wav = std::env::temp_dir().join(format!("accentflow-hf-prev-{ts}.wav"));
+            accentflow_ai::dubbing::write_wav_file(&prev_wav, &pcm_24k, POCKET_TTS_SAMPLE_RATE)
+                .map_err(|e| e.to_string())?;
+            match send_raw_once(&DaemonCommand::InjectAudioFile {
+                wav_path: prev_wav.to_string_lossy().to_string(),
+                route_to_virtual: false,
+                preview_on_speakers: true,
+                expected_generation: None,
+            })
+            .await?
+            {
+                DaemonResponse::Ok { .. } => Ok(()),
+                DaemonResponse::Error { message } => Err(message),
+                _ => Err("Unexpected response to local preview InjectAudioFile".into()),
+            }
+        })
+    }
+}
+
+struct TauriHandsFreeSink {
+    app: AppHandle,
+}
+
+impl HandsFreeEventSink for TauriHandsFreeSink {
+    fn emit(&self, event: HandsFreeEvent) {
+        match event {
+            HandsFreeEvent::State(st) => {
+                let _ = self.app.emit("handsfree-live-state", st);
+            }
+            HandsFreeEvent::Warning(msg) => {
+                let _ = self.app.emit("handsfree-live-warning", msg);
+            }
+            HandsFreeEvent::Error(msg) => {
+                let _ = self.app.emit("handsfree-live-error", msg);
+            }
+            HandsFreeEvent::Clause(ev) => {
+                let _ = self.app.emit("handsfree-live-event", ev);
+            }
+        }
+    }
+}
+
+struct WarmEngineConverter {
+    engine: Arc<Mutex<Option<LivePhraseEngine>>>,
+}
+
+impl HandsFreeConverter for WarmEngineConverter {
+    fn convert_clause_streaming(
+        &self,
+        samples_16k: &[f32],
+        voice_id: &str,
+        glossary: &[(String, String)],
+        mimi_batch_frames: usize,
+        on_chunk: &mut (dyn FnMut(&[f32]) + Send),
+    ) -> Result<StreamingPhraseMetrics, String> {
+        let mut guard = self.engine.lock().unwrap();
+        let Some(ref mut eng) = *guard else {
+            return Err("Live engine unloaded".to_string());
+        };
+        eng.convert_pcm_16k_streaming(samples_16k, voice_id, glossary, mimi_batch_frames, |pcm| {
+            on_chunk(pcm);
+        })
+        .map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -519,7 +659,7 @@ fn is_live_phrase_warm(state: State<'_, LivePhraseState>) -> bool {
 
 #[tauri::command]
 async fn live_phrase_ptt_start(state: State<'_, LivePhraseState>) -> Result<(), String> {
-    if state.handsfree_running.load(Ordering::Acquire) {
+    if state.handsfree.current_state() != HandsFreeLifecycleState::Idle {
         return Err(
             "Stop Hands-Free Live Streaming before using Push-to-Speak.".into(),
         );
@@ -648,17 +788,22 @@ async fn live_phrase_ptt_stop(
 
 #[tauri::command]
 fn is_handsfree_live_running(state: State<'_, LivePhraseState>) -> bool {
-    state.handsfree_running.load(Ordering::Acquire)
+    state.handsfree.is_running_or_starting()
 }
 
 #[tauri::command]
-async fn stop_handsfree_live_accent(state: State<'_, LivePhraseState>) -> Result<bool, String> {
-    state.handsfree_stop.store(true, Ordering::SeqCst);
-    match send_to_daemon(DaemonCommand::StopLiveStreamTap).await? {
-        DaemonResponse::Ok { .. } => Ok(true),
-        DaemonResponse::Error { message } => Err(message),
-        _ => Err("Unexpected response to StopLiveStreamTap".into()),
-    }
+fn get_handsfree_live_state(state: State<'_, LivePhraseState>) -> HandsFreeLifecycleState {
+    state.handsfree.current_state()
+}
+
+#[tauri::command]
+async fn stop_handsfree_live_accent(
+    app: AppHandle,
+    state: State<'_, LivePhraseState>,
+) -> Result<HandsFreeLifecycleState, String> {
+    let backend = Arc::new(DaemonHandsFreeBackend);
+    let sink = Arc::new(TauriHandsFreeSink { app });
+    state.handsfree.stop(backend, sink).await
 }
 
 #[tauri::command]
@@ -669,18 +814,7 @@ async fn start_handsfree_live_accent(
     glossary: Vec<(String, String)>,
     route_to_virtual: bool,
     preview_on_speakers: bool,
-) -> Result<bool, String> {
-    if state.handsfree_running.load(Ordering::Acquire) {
-        return Ok(true);
-    }
-
-    // Start daemon live capture tap and get current generation token
-    let tap_gen = match send_to_daemon(DaemonCommand::StartLiveStreamTap).await? {
-        DaemonResponse::LiveTapStarted { generation } => generation,
-        DaemonResponse::Error { message } => return Err(message),
-        _ => return Err("Unexpected response to StartLiveStreamTap".into()),
-    };
-
+) -> Result<HandsFreeLifecycleState, String> {
     // Ensure warm LivePhraseEngine is loaded before starting worker
     if state.engine.lock().unwrap().is_none() {
         let models_dir = default_models_dir();
@@ -692,230 +826,32 @@ async fn start_handsfree_live_accent(
         *state.engine.lock().unwrap() = Some(loaded);
     }
 
-    state.handsfree_stop.store(false, Ordering::SeqCst);
-    state.handsfree_running.store(true, Ordering::SeqCst);
-
-    let stop_flag = Arc::clone(&state.handsfree_stop);
-    let running_flag = Arc::clone(&state.handsfree_running);
-    let engine_arc = Arc::clone(&state.engine);
     let models_dir = default_models_dir();
-
-    tauri::async_runtime::spawn(async move {
-        let env = match ensure_ort_initialized(&models_dir) {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = app.emit("handsfree-live-error", e.to_string());
-                running_flag.store(false, Ordering::SeqCst);
-                let _ = send_to_daemon(DaemonCommand::StopLiveStreamTap).await;
-                return;
-            }
-        };
+    let vad = tokio::task::spawn_blocking(move || {
+        let env = ensure_ort_initialized(&models_dir).map_err(|e| e.to_string())?;
         let vad_path = silero_vad_path(&models_dir);
-        let mut vad = match StreamingSileroVad::load(&env, &vad_path, LiveVadConfig::default()) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = app.emit("handsfree-live-error", e.to_string());
-                running_flag.store(false, Ordering::SeqCst);
-                let _ = send_to_daemon(DaemonCommand::StopLiveStreamTap).await;
-                return;
-            }
-        };
-        let mut downsampler =
-            match StreamingSincResampler::new(CANONICAL_SAMPLE_RATE, ASR_SAMPLE_RATE, 1024) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = app.emit("handsfree-live-error", e);
-                    running_flag.store(false, Ordering::SeqCst);
-                    let _ = send_to_daemon(DaemonCommand::StopLiveStreamTap).await;
-                    return;
-                }
-            };
+        StreamingSileroVad::load(&env, &vad_path, LiveVadConfig::default())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-        let mut active_gen = tap_gen;
-        let mut playback_drain_deadline = Instant::now();
-        let mut pcm_16k_buf = Vec::with_capacity(2048);
-
-        while !stop_flag.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(32)).await;
-            let polled = match send_raw_once(&DaemonCommand::PollLiveStreamAudio).await {
-                Ok(DaemonResponse::LiveAudioChunk {
-                    samples_48k,
-                    generation,
-                    tap_active,
-                    dropped_blocks,
-                }) => (samples_48k, generation, tap_active, dropped_blocks),
-                _ => continue,
-            };
-            let (samples_48k, cur_gen, tap_active, dropped_blocks) = polled;
-            if !tap_active {
-                let _ = app.emit(
-                    "handsfree-live-error",
-                    "Live capture tap stopped by daemon.",
-                );
-                break;
-            }
-            if dropped_blocks > 0 {
-                let _ = app.emit(
-                    "handsfree-live-error",
-                    format!(
-                        "Overload: dropped {} captured 10 ms audio block(s) while inference was busy.",
-                        dropped_blocks
-                    ),
-                );
-            }
-            if cur_gen != active_gen {
-                // Route/mute changed -> reset VAD, input downsampler history & drain clock so zero stale audio bleeds!
-                active_gen = cur_gen;
-                vad.reset();
-                if let Ok(fresh_ds) =
-                    StreamingSincResampler::new(CANONICAL_SAMPLE_RATE, ASR_SAMPLE_RATE, 1024)
-                {
-                    downsampler = fresh_ds;
-                }
-                playback_drain_deadline = Instant::now();
-                continue;
-            }
-            if samples_48k.is_empty() {
-                continue;
-            }
-
-            pcm_16k_buf.clear();
-            if downsampler.push(&samples_48k, &mut pcm_16k_buf).is_err() || pcm_16k_buf.is_empty() {
-                continue;
-            }
-            let clauses = match vad.push_samples_16k(&pcm_16k_buf) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-
-            for clause in clauses {
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let clause_in_sec = clause.samples_16k.len() as f32 / ASR_SAMPLE_RATE as f32;
-                let eng_clone = Arc::clone(&engine_arc);
-                let v_id = voice_id.clone();
-                let gl = glossary.clone();
-                let clause_gen = active_gen;
-                let samples_16k = clause.samples_16k;
-
-                // Stream Mimi batch=4 chunks straight to daemon over channel as they decode!
-                let (chunk_tx, mut chunk_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<(Vec<f32>, bool)>();
-
-                let route_v = route_to_virtual;
-                let preview_s = preview_on_speakers;
-                let sender_stop = Arc::clone(&stop_flag);
-                let sender_task = tokio::spawn(async move {
-                    let mut preview_acc: Vec<f32> = Vec::new();
-                    let mut first_err: Option<String> = None;
-                    while let Some((pcm_24k, is_final)) = chunk_rx.recv().await {
-                        if sender_stop.load(Ordering::Relaxed) {
-                            preview_acc.clear();
-                            break;
-                        }
-                        if preview_s {
-                            preview_acc.extend_from_slice(&pcm_24k);
-                        }
-                        if route_v && first_err.is_none() {
-                            match send_raw_once(&DaemonCommand::PushConvertedPcm {
-                                generation: clause_gen,
-                                sample_rate: POCKET_TTS_SAMPLE_RATE,
-                                samples: pcm_24k,
-                                is_final,
-                            })
-                            .await
-                            {
-                                Ok(DaemonResponse::Ok { .. }) => {}
-                                Ok(DaemonResponse::Error { message }) => {
-                                    first_err = Some(message);
-                                }
-                                Err(e) => first_err = Some(e),
-                                _ => {}
-                            }
-                        }
-                    }
-                    if preview_s && !preview_acc.is_empty() && !sender_stop.load(Ordering::Relaxed) {
-                        let ts = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis();
-                        let prev_wav =
-                            std::env::temp_dir().join(format!("accentflow-hf-prev-{ts}.wav"));
-                        if accentflow_ai::dubbing::write_wav_file(
-                            &prev_wav,
-                            &preview_acc,
-                            POCKET_TTS_SAMPLE_RATE,
-                        )
-                        .is_ok()
-                        {
-                            let _ = send_raw_once(&DaemonCommand::InjectAudioFile {
-                                wav_path: prev_wav.to_string_lossy().to_string(),
-                                route_to_virtual: false,
-                                preview_on_speakers: true,
-                                expected_generation: None,
-                            })
-                            .await;
-                        }
-                    }
-                    first_err
-                });
-
-                let metrics_res = tokio::task::spawn_blocking(move || {
-                    let mut guard = eng_clone.lock().unwrap();
-                    let Some(ref mut eng) = *guard else {
-                        return Err("Live engine unloaded".to_string());
-                    };
-                    let res = eng
-                        .convert_pcm_16k_streaming(&samples_16k, &v_id, &gl, 4, |pcm_24k| {
-                            let _ = chunk_tx.send((pcm_24k.to_vec(), false));
-                        })
-                        .map_err(|e| e.to_string());
-                    let _ = chunk_tx.send((Vec::new(), true));
-                    res
-                })
-                .await
-                .map_err(|e| e.to_string());
-
-                let playback_error = sender_task.await.unwrap_or(None);
-
-                if let Ok(Ok(m)) = metrics_res {
-                    if !m.transcript.trim().is_empty() && !stop_flag.load(Ordering::Relaxed) {
-                        // Drain-aware backlog clock: accounts for silence/drain time between clauses
-                        let now = Instant::now();
-                        playback_drain_deadline = playback_drain_deadline.max(now)
-                            + Duration::from_secs_f32(m.audio_duration_sec.max(0.0));
-                        let queued_backlog_sec = playback_drain_deadline
-                            .saturating_duration_since(now)
-                            .as_secs_f32();
-                        let _ = app.emit(
-                            "handsfree-live-event",
-                            HandsFreeClauseEvent {
-                                clause_id: clause.clause_id,
-                                transcript: m.transcript,
-                                normalized_text: m.normalized_text,
-                                voice_id: m.voice_id,
-                                split_reason: format!("{:?}", clause.reason),
-                                input_duration_sec: clause_in_sec,
-                                output_duration_sec: m.audio_duration_sec,
-                                asr_ms: m.asr_ms,
-                                tts_first_chunk_ms: m.tts_first_chunk_ms,
-                                tts_total_ms: m.tts_total_ms,
-                                cumulative_backlog_sec: queued_backlog_sec,
-                                backlog_warning: queued_backlog_sec > 3.5,
-                                playback_error,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        let _ = send_to_daemon(DaemonCommand::StopLiveStreamTap).await;
-        running_flag.store(false, Ordering::SeqCst);
+    let backend = Arc::new(DaemonHandsFreeBackend);
+    let sink = Arc::new(TauriHandsFreeSink { app });
+    let converter = Arc::new(WarmEngineConverter {
+        engine: Arc::clone(&state.engine),
     });
+    let cfg = HandsFreeStartConfig::production(
+        voice_id,
+        glossary,
+        route_to_virtual,
+        preview_on_speakers,
+    );
 
-    Ok(true)
+    state
+        .handsfree
+        .start(cfg, backend, sink, converter, vad, default_downsampler_factory())
+        .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -924,8 +860,7 @@ pub fn run() {
         .manage(LivePhraseState {
             engine: Arc::new(Mutex::new(None)),
             active_take_generation: Mutex::new(None),
-            handsfree_stop: Arc::new(AtomicBool::new(true)),
-            handsfree_running: Arc::new(AtomicBool::new(false)),
+            handsfree: Arc::new(HandsFreeController::new()),
         })
         .invoke_handler(tauri::generate_handler![
             daemon_ping,
@@ -963,6 +898,7 @@ pub fn run() {
             start_handsfree_live_accent,
             stop_handsfree_live_accent,
             is_handsfree_live_running,
+            get_handsfree_live_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AccentFlow Studio UI");

@@ -225,9 +225,9 @@ fn handle_command(
                 },
             }
         }
-        DaemonCommand::StartLiveStreamTap => {
+        DaemonCommand::StartLiveStreamTap { allow_when_muted } => {
             let guard = engine.lock().unwrap();
-            match guard.start_live_stream_tap() {
+            match guard.start_live_stream_tap(allow_when_muted) {
                 Ok(generation) => DaemonResponse::LiveTapStarted { generation },
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),

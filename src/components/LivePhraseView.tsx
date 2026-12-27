@@ -20,6 +20,7 @@ import {
   AUDITED_VOICES,
   type DownloadProgressEvent,
   type HandsFreeClauseEvent,
+  type HandsFreeLifecycleState,
   type LivePhraseResult,
   type LiveTelemetry,
   type ModelPackStatus,
@@ -54,12 +55,19 @@ export const LivePhraseView: React.FC<Props> = ({
 
   const [engineWarm, setEngineWarm] = useState(false);
   const [warming, setWarming] = useState(false);
-  const [handsFreeRunning, setHandsFreeRunning] = useState(false);
+  const [handsFreeState, setHandsFreeState] =
+    useState<HandsFreeLifecycleState>("idle");
+  const [handsFreeWarning, setHandsFreeWarning] = useState<string | null>(null);
   const [handsFreeClauses, setHandsFreeClauses] = useState<HandsFreeClauseEvent[]>([]);
   const [pttPhase, setPttPhase] = useState<PttPhase>("idle");
   const [switchingMode, setSwitchingMode] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [history, setHistory] = useState<LivePhraseResult[]>([]);
+
+  const handsFreeActive = handsFreeState !== "idle";
+  const handsFreeRunning = handsFreeState === "running";
+  const handsFreeTransitioning =
+    handsFreeState === "starting" || handsFreeState === "stopping";
 
   // Fix B: Synchronous ref-backed PTT state machine (eliminates quick-click & async start races)
   const phaseRef = useRef<PttPhase>("idle");
@@ -83,14 +91,14 @@ export const LivePhraseView: React.FC<Props> = ({
   const refreshState = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [st, warm, hf] = await Promise.all([
+      const [st, warm, hfState] = await Promise.all([
         daemonApi.getModelStatus(),
         daemonApi.isLivePhraseWarm(),
-        daemonApi.isHandsFreeLiveRunning(),
+        daemonApi.getHandsFreeLiveState(),
       ]);
       setModelStatus(st);
       setEngineWarm(warm);
-      setHandsFreeRunning(hf);
+      setHandsFreeState(hfState);
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -104,6 +112,8 @@ export const LivePhraseView: React.FC<Props> = ({
     if (!isTauriRuntime()) return;
     let unlistenDl: (() => void) | undefined;
     let unlistenHf: (() => void) | undefined;
+    let unlistenHfState: (() => void) | undefined;
+    let unlistenHfWarn: (() => void) | undefined;
     let unlistenHfErr: (() => void) | undefined;
     daemonApi.onDownloadProgress((ev) => setDlProgress(ev)).then((fn) => {
       unlistenDl = fn;
@@ -118,10 +128,28 @@ export const LivePhraseView: React.FC<Props> = ({
       .then((fn) => {
         unlistenHf = fn;
       });
+    // Derive running/starting/stopping/idle strictly from confirmed backend worker transitions!
+    daemonApi
+      .onHandsFreeState((st) => {
+        setHandsFreeState(st);
+        if (st === "idle") {
+          setHandsFreeWarning(null);
+        }
+      })
+      .then((fn) => {
+        unlistenHfState = fn;
+      });
+    // Recoverable overload drops show a warning banner WITHOUT flipping the Stop control to Start!
+    daemonApi
+      .onHandsFreeWarning((msg) => {
+        setHandsFreeWarning(msg);
+      })
+      .then((fn) => {
+        unlistenHfWarn = fn;
+      });
     daemonApi
       .onHandsFreeError((msg) => {
         setErrorMsg(`Hands-free error: ${msg}`);
-        setHandsFreeRunning(false);
       })
       .then((fn) => {
         unlistenHfErr = fn;
@@ -129,6 +157,8 @@ export const LivePhraseView: React.FC<Props> = ({
     return () => {
       unlistenDl?.();
       unlistenHf?.();
+      unlistenHfState?.();
+      unlistenHfWarn?.();
       unlistenHfErr?.();
     };
   }, []);
@@ -267,20 +297,29 @@ export const LivePhraseView: React.FC<Props> = ({
   };
 
   const handleToggleHandsFree = async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || handsFreeTransitioning) return;
     setErrorMsg(null);
+    setHandsFreeWarning(null);
     try {
       if (handsFreeRunning) {
-        await daemonApi.stopHandsFreeLiveAccent();
-        setHandsFreeRunning(false);
+        setHandsFreeState("stopping");
+        const nextState = await daemonApi.stopHandsFreeLiveAccent();
+        setHandsFreeState(nextState);
       } else {
-        if (routeToVirtual && telemetry.output_mode !== "converted") {
+        if (!routeToVirtual && !previewOnSpeakers) {
           setErrorMsg(
-            "Switch Virtual Cable Output Mode to 'Converted Accent' before starting Hands-Free Live Mode."
+            "Enable either 'Hear Output on Headphones / Speakers' or 'Inject into Virtual Mic' before starting Hands-Free Live Mode."
           );
           return;
         }
-        await daemonApi.startHandsFreeLiveAccent(
+        if (routeToVirtual && telemetry.output_mode !== "converted") {
+          setErrorMsg(
+            "Switch Virtual Cable Output Mode to 'Converted Accent' before starting virtual Hands-Free Live Mode (or uncheck Virtual Mic for local speaker preview while muted)."
+          );
+          return;
+        }
+        setHandsFreeState("starting");
+        const nextState = await daemonApi.startHandsFreeLiveAccent(
           selectedVoice,
           [
             ["UPI", "U P I"],
@@ -291,11 +330,16 @@ export const LivePhraseView: React.FC<Props> = ({
           previewOnSpeakers
         );
         setEngineWarm(true);
-        setHandsFreeRunning(true);
+        setHandsFreeState(nextState);
       }
     } catch (e) {
       setErrorMsg(`Hands-Free toggle failed: ${e}`);
-      setHandsFreeRunning(false);
+      try {
+        const confirmed = await daemonApi.getHandsFreeLiveState();
+        setHandsFreeState(confirmed);
+      } catch {
+        setHandsFreeState("idle");
+      }
     }
   };
 
@@ -467,9 +511,16 @@ export const LivePhraseView: React.FC<Props> = ({
       </div>
 
       {(errorMsg || telemetry.last_playback_error) && (
+        <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+          <span>{errorMsg ?? telemetry.last_playback_error}</span>
+        </div>
+      )}
+
+      {handsFreeWarning && (
         <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-          <span>{errorMsg ?? telemetry.last_playback_error}</span>
+          <span>{handsFreeWarning}</span>
         </div>
       )}
 
@@ -484,7 +535,7 @@ export const LivePhraseView: React.FC<Props> = ({
               onPointerCancel={handlePointerCancel}
               disabled={
                 converting ||
-                handsFreeRunning ||
+                handsFreeActive ||
                 (isTauriRuntime() && !modelStatus?.all_phase3_ready)
               }
               className={`flex h-28 w-28 cursor-pointer flex-col items-center justify-center rounded-full border-2 font-bold transition select-none touch-none disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -533,16 +584,37 @@ export const LivePhraseView: React.FC<Props> = ({
 
             <button
               onClick={handleToggleHandsFree}
-              disabled={converting || (isTauriRuntime() && !modelStatus?.all_phase3_ready) || !engineRunning}
+              disabled={
+                converting ||
+                handsFreeTransitioning ||
+                (isTauriRuntime() && !modelStatus?.all_phase3_ready) ||
+                (!handsFreeRunning && !engineRunning)
+              }
               className={`mt-4 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 handsFreeRunning
                   ? "border border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                  : handsFreeTransitioning
+                  ? "border border-amber-400/50 bg-amber-500/15 text-amber-200"
                   : "border border-cyan-500/35 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20"
               }`}
             >
-              <Radio className={`h-3.5 w-3.5 ${handsFreeRunning ? "animate-pulse text-emerald-400" : ""}`} />
-              {handsFreeRunning
+              {handsFreeTransitioning ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Radio
+                  className={`h-3.5 w-3.5 ${
+                    handsFreeRunning ? "animate-pulse text-emerald-400" : ""
+                  }`}
+                />
+              )}
+              {handsFreeState === "stopping"
+                ? "Stopping Hands-Free Live Streaming..."
+                : handsFreeState === "starting"
+                ? "Starting Hands-Free Live Streaming..."
+                : handsFreeRunning
                 ? "Stop Hands-Free Live Streaming (VAD + Mimi)"
+                : !routeToVirtual && previewOnSpeakers
+                ? "Start Hands-Free Local Preview (Cable Stays Muted)"
                 : "Start Hands-Free Live Streaming (Beta • VAD Clauses)"}
             </button>
           </div>
@@ -615,8 +687,9 @@ export const LivePhraseView: React.FC<Props> = ({
               <input
                 type="checkbox"
                 checked={previewOnSpeakers}
+                disabled={handsFreeActive}
                 onChange={(e) => setPreviewOnSpeakers(e.target.checked)}
-                className="h-4 w-4 accent-cyan-500"
+                className="h-4 w-4 accent-cyan-500 disabled:opacity-50"
               />
             </label>
 
@@ -628,8 +701,9 @@ export const LivePhraseView: React.FC<Props> = ({
               <input
                 type="checkbox"
                 checked={routeToVirtual}
+                disabled={handsFreeActive}
                 onChange={(e) => setRouteToVirtual(e.target.checked)}
-                className="h-4 w-4 accent-emerald-500"
+                className="h-4 w-4 accent-emerald-500 disabled:opacity-50"
               />
             </label>
           </div>

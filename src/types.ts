@@ -378,6 +378,12 @@ export interface LivePhraseResult {
   playback_error: string | null;
 }
 
+export type HandsFreeLifecycleState =
+  | "idle"
+  | "starting"
+  | "running"
+  | "stopping";
+
 export interface HandsFreeClauseEvent {
   clause_id: number;
   transcript: string;

@@ -8,6 +8,7 @@ import type {
   DubExportFormat,
   DubProgressEvent,
   HandsFreeClauseEvent,
+  HandsFreeLifecycleState,
   LivePhraseResult,
   LiveTelemetry,
   ModelPackStatus,
@@ -131,16 +132,25 @@ export const daemonApi = {
     routeToVirtual: boolean,
     previewOnSpeakers: boolean
   ) =>
-    invoke<boolean>("start_handsfree_live_accent", {
+    invoke<HandsFreeLifecycleState>("start_handsfree_live_accent", {
       voiceId,
       glossary,
       routeToVirtual,
       previewOnSpeakers,
     }),
-  stopHandsFreeLiveAccent: () => invoke<boolean>("stop_handsfree_live_accent"),
+  stopHandsFreeLiveAccent: () =>
+    invoke<HandsFreeLifecycleState>("stop_handsfree_live_accent"),
   isHandsFreeLiveRunning: () => invoke<boolean>("is_handsfree_live_running"),
+  getHandsFreeLiveState: () =>
+    invoke<HandsFreeLifecycleState>("get_handsfree_live_state"),
   onHandsFreeClause: (cb: (ev: HandsFreeClauseEvent) => void): Promise<UnlistenFn> =>
     listen<HandsFreeClauseEvent>("handsfree-live-event", (e) => cb(e.payload)),
+  onHandsFreeState: (
+    cb: (state: HandsFreeLifecycleState) => void
+  ): Promise<UnlistenFn> =>
+    listen<HandsFreeLifecycleState>("handsfree-live-state", (e) => cb(e.payload)),
+  onHandsFreeWarning: (cb: (msg: string) => void): Promise<UnlistenFn> =>
+    listen<string>("handsfree-live-warning", (e) => cb(e.payload)),
   onHandsFreeError: (cb: (msg: string) => void): Promise<UnlistenFn> =>
     listen<string>("handsfree-live-error", (e) => cb(e.payload)),
 };

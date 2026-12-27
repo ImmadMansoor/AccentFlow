@@ -330,7 +330,13 @@ pub enum DaemonCommand {
         expected_generation: Option<u64>,
     },
     /// Gate 2 Hands-Free Live Mode: start tapping cleaned 48 kHz frames into a bounded IPC ring.
-    StartLiveStreamTap,
+    /// `allow_when_muted` must be `false` for virtual call transmission (so muted speech NEVER
+    /// buffers into the tap), and `true` ONLY for explicit local-only speaker preview when
+    /// virtual routing is disabled.
+    StartLiveStreamTap {
+        #[serde(default)]
+        allow_when_muted: bool,
+    },
     /// Gate 2 Hands-Free Live Mode: drain available cleaned 48 kHz frames for streaming Silero VAD.
     PollLiveStreamAudio,
     /// Gate 2 Hands-Free Live Mode: stop tapping live capture frames.
@@ -535,6 +541,22 @@ pub struct LivePhraseResult {
     pub wav_path: String,
     #[serde(default)]
     pub playback_error: Option<String>,
+}
+
+/// Confirmed lifecycle state of the Gate 2 Hands-Free Live Streaming worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandsFreeLifecycleState {
+    Idle,
+    Starting,
+    Running,
+    Stopping,
+}
+
+impl Default for HandsFreeLifecycleState {
+    fn default() -> Self {
+        Self::Idle
+    }
 }
 
 /// Real-time telemetry event emitted per clause in Gate 2 Hands-Free Live Streaming Mode.

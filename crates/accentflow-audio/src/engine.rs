@@ -95,6 +95,11 @@ struct MicTestBuffer {
     playback_device_id: Option<String>,
 }
 
+struct LiveTapBuffer {
+    blocks: VecDeque<LiveTapBlock>,
+    allow_when_muted: bool,
+}
+
 struct SharedState {
     dsp_config: Mutex<DspConfig>,
     telemetry: Mutex<LiveTelemetry>,
@@ -109,7 +114,9 @@ struct SharedState {
     mic_test_capture: Mutex<Option<MicTestBuffer>>,
     last_mic_test_audio: Mutex<Vec<f32>>,
     phrase_capture: Mutex<Option<Vec<f32>>>,
-    live_tap_buf: Mutex<Option<VecDeque<LiveTapBlock>>>,
+    live_tap_buf: Mutex<Option<LiveTapBuffer>>,
+    live_tap_active: AtomicBool,
+    live_tap_allow_when_muted: AtomicBool,
     live_tap_seq: AtomicU64,
     live_tap_dropped_blocks: AtomicU64,
     converted_stream_resampler: Mutex<Option<(u64, u32, StreamingToCanonicalResampler)>>,
@@ -134,8 +141,8 @@ impl SharedState {
         // Clear any buffered pre-transition live tap blocks and streaming resampler state immediately
         // so audio captured while Muted or in a previous turn can NEVER leak after unmute/mode switch!
         if let Ok(mut tap) = self.live_tap_buf.lock() {
-            if let Some(ref mut q) = *tap {
-                q.clear();
+            if let Some(ref mut buf) = *tap {
+                buf.blocks.clear();
             }
         }
         if let Ok(mut resamp) = self.converted_stream_resampler.lock() {
@@ -225,6 +232,8 @@ impl AudioEngine {
                 last_mic_test_audio: Mutex::new(Vec::new()),
                 phrase_capture: Mutex::new(None),
                 live_tap_buf: Mutex::new(None),
+                live_tap_active: AtomicBool::new(false),
+                live_tap_allow_when_muted: AtomicBool::new(false),
                 live_tap_seq: AtomicU64::new(0),
                 live_tap_dropped_blocks: AtomicU64::new(0),
                 converted_stream_resampler: Mutex::new(None),
@@ -452,6 +461,10 @@ impl AudioEngine {
         self.stop_render_cluster();
         let _ = self.stop_recording();
         *self.shared.phrase_capture.lock().unwrap() = None;
+        self.shared.live_tap_active.store(false, Ordering::Release);
+        self.shared
+            .live_tap_allow_when_muted
+            .store(false, Ordering::Release);
         *self.shared.live_tap_buf.lock().unwrap() = None;
         *self.shared.converted_stream_resampler.lock().unwrap() = None;
 
@@ -629,16 +642,33 @@ impl AudioEngine {
 
     /// Gate 2 Hands-Free Live Mode: start tapping cleaned 48 kHz frames into a generation-tagged
     /// bounded IPC queue.
-    pub fn start_live_stream_tap(&self) -> Result<u64, AudioError> {
+    ///
+    /// - When `allow_when_muted == false` (virtual call transmission), requires `OutputMode::Converted`
+    ///   at start and suppresses all tap capture whenever `OutputMode::Muted` is active.
+    /// - When `allow_when_muted == true` (explicit local-only speaker preview), allows capturing
+    ///   while the virtual cable remains safely `OutputMode::Muted` without enabling the cable.
+    pub fn start_live_stream_tap(&self, allow_when_muted: bool) -> Result<u64, AudioError> {
         {
             let t = self.shared.telemetry.lock().unwrap();
             if t.status != EngineStatus::Running {
                 return Err(AudioError::NotRunning);
             }
         }
+        if !allow_when_muted && self.shared.current_mode() != OutputMode::Converted {
+            return Err(AudioError::RoutingConflict(
+                "Virtual Cable Output Mode must be 'Converted Accent' to start virtual Hands-Free Live Mode. Switch the cable to Converted Accent, or disable Virtual Mic routing for local-only speaker preview."
+                    .into(),
+            ));
+        }
         self.shared.live_tap_dropped_blocks.store(0, Ordering::Relaxed);
-        *self.shared.live_tap_buf.lock().unwrap() =
-            Some(VecDeque::with_capacity(LIVE_TAP_MAX_BLOCKS));
+        *self.shared.live_tap_buf.lock().unwrap() = Some(LiveTapBuffer {
+            blocks: VecDeque::with_capacity(LIVE_TAP_MAX_BLOCKS),
+            allow_when_muted,
+        });
+        self.shared
+            .live_tap_allow_when_muted
+            .store(allow_when_muted, Ordering::Release);
+        self.shared.live_tap_active.store(true, Ordering::Release);
         Ok(self.shared.current_generation())
     }
 
@@ -651,13 +681,13 @@ impl AudioEngine {
             .live_tap_dropped_blocks
             .swap(0, Ordering::Relaxed);
         let mut guard = self.shared.live_tap_buf.lock().unwrap();
-        let Some(ref mut q) = *guard else {
+        let Some(ref mut tap) = *guard else {
             return (Vec::new(), cur_gen, false, dropped);
         };
         let mut samples = Vec::with_capacity(RNNOISE_FRAME_SIZE * 10);
         let mut blocks_taken = 0usize;
         while blocks_taken < 10 {
-            let Some(block) = q.pop_front() else {
+            let Some(block) = tap.blocks.pop_front() else {
                 break;
             };
             // Strictly discard any block captured under an older generation (never re-tag as current!)
@@ -673,6 +703,10 @@ impl AudioEngine {
     /// Gate 2 Hands-Free Live Mode: stop tapping live capture frames, invalidate the active stream
     /// generation, and flush queued converted playback immediately.
     pub fn stop_live_stream_tap(&self) -> Result<(), AudioError> {
+        self.shared.live_tap_active.store(false, Ordering::Release);
+        self.shared
+            .live_tap_allow_when_muted
+            .store(false, Ordering::Release);
         *self.shared.live_tap_buf.lock().unwrap() = None;
         *self.shared.converted_stream_resampler.lock().unwrap() = None;
         let mode = self.shared.current_mode();
@@ -685,6 +719,25 @@ impl AudioEngine {
             self.shared.flush_confirmed.store(true, Ordering::Release);
         }
         Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn set_status_running_for_test(&self) {
+        self.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
+    }
+
+    #[doc(hidden)]
+    pub fn advance_mode_for_test(&self, next_mode: OutputMode) -> u64 {
+        let g = self.shared.advance_generation(next_mode, false);
+        self.shared.applied_generation.store(g, Ordering::Release);
+        self.shared.flush_confirmed.store(true, Ordering::Release);
+        g
+    }
+
+    #[doc(hidden)]
+    pub fn push_live_tap_frame_for_test(&self, frame_480: [f32; RNNOISE_FRAME_SIZE]) {
+        let mode = self.shared.current_mode();
+        push_live_tap_frame(&self.shared, mode, frame_480);
     }
 
     /// Gate 2 Streaming Playback: push a streaming PCM chunk (e.g. 4-frame 24 kHz Mimi batch)
@@ -1221,35 +1274,7 @@ fn run_capture_session(
             }
 
             // Tap cleaned 48 kHz frames for Gate 2 Hands-Free Live Streaming Mode:
-            // - Suppressed while OutputMode::Muted so muted speech NEVER buffers into the call tap.
-            // - Every 10 ms block is stamped at capture time with generation & sequence number.
-            // - Overflows and lock-contention skips are counted explicitly in `live_tap_dropped_blocks`.
-            if current_mode != OutputMode::Muted {
-                let cap_gen = shared.current_generation();
-                match shared.live_tap_buf.try_lock() {
-                    Ok(mut tap_guard) => {
-                        if let Some(ref mut q) = *tap_guard {
-                            while q.len() >= LIVE_TAP_MAX_BLOCKS {
-                                q.pop_front();
-                                shared
-                                    .live_tap_dropped_blocks
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            let seq = shared.live_tap_seq.fetch_add(1, Ordering::Relaxed);
-                            q.push_back(LiveTapBlock {
-                                generation: cap_gen,
-                                seq,
-                                samples: frame_480,
-                            });
-                        }
-                    }
-                    Err(_) => {
-                        shared
-                            .live_tap_dropped_blocks
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
+            push_live_tap_frame(shared, current_mode, frame_480);
 
             // Capture 5-second Mic Test clip if active
             let mut completed_test: Option<(Vec<f32>, Option<String>)> = None;
@@ -1661,6 +1686,50 @@ fn play_pcm_on_default_speakers(samples: &[f32], sample_rate: u32) -> Result<(),
     Ok(())
 }
 
+fn push_live_tap_frame(
+    shared: &SharedState,
+    current_mode: OutputMode,
+    frame_480: [f32; RNNOISE_FRAME_SIZE],
+) {
+    // - Suppressed while OutputMode::Muted for virtual calls (`allow_when_muted == false`)
+    //   so muted speech NEVER buffers into the call tap.
+    // - Allowed while OutputMode::Muted ONLY when explicit local-only speaker preview was
+    //   requested (`allow_when_muted == true`, virtual cable stays safely Muted).
+    // - Every 10 ms block is stamped at capture time with generation & sequence number.
+    // - Overflows and lock-contention skips are counted explicitly in `live_tap_dropped_blocks`.
+    if shared.live_tap_active.load(Ordering::Acquire)
+        && (current_mode != OutputMode::Muted
+            || shared.live_tap_allow_when_muted.load(Ordering::Acquire))
+    {
+        let cap_gen = shared.current_generation();
+        match shared.live_tap_buf.try_lock() {
+            Ok(mut tap_guard) => {
+                if let Some(ref mut tap) = *tap_guard {
+                    if current_mode != OutputMode::Muted || tap.allow_when_muted {
+                        while tap.blocks.len() >= LIVE_TAP_MAX_BLOCKS {
+                            tap.blocks.pop_front();
+                            shared
+                                .live_tap_dropped_blocks
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        let seq = shared.live_tap_seq.fetch_add(1, Ordering::Relaxed);
+                        tap.blocks.push_back(LiveTapBlock {
+                            generation: cap_gen,
+                            seq,
+                            samples: frame_480,
+                        });
+                    }
+                }
+            }
+            Err(_) => {
+                shared
+                    .live_tap_dropped_blocks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 #[inline]
 fn decode_sample(bytes: &mut VecDeque<u8>, width: usize, is_float: bool) -> f32 {
     match (width, is_float) {
@@ -1860,13 +1929,13 @@ mod tests {
         let eng = AudioEngine::new();
         eng.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
         eng.shared.advance_generation(OutputMode::Converted, false);
-        eng.start_live_stream_tap().unwrap();
+        eng.start_live_stream_tap(false).unwrap();
 
         // Enter Muted and simulate a FULL 4-second queue (400 blocks) of muted marker samples
         let muted_gen = eng.shared.advance_generation(OutputMode::Muted, false);
         {
             let mut tap = eng.shared.live_tap_buf.lock().unwrap();
-            let q = tap.as_mut().unwrap();
+            let q = &mut tap.as_mut().unwrap().blocks;
             for seq in 0..LIVE_TAP_MAX_BLOCKS {
                 q.push_back(LiveTapBlock {
                     generation: muted_gen,
@@ -1882,7 +1951,7 @@ mod tests {
         // Even if a stray old-generation block somehow lingered, poll MUST discard it and NEVER re-tag as `fresh`
         {
             let mut tap = eng.shared.live_tap_buf.lock().unwrap();
-            let q = tap.as_mut().unwrap();
+            let q = &mut tap.as_mut().unwrap().blocks;
             q.push_back(LiveTapBlock {
                 generation: muted_gen,
                 seq: 9999,
@@ -1915,7 +1984,7 @@ mod tests {
         let eng = AudioEngine::new();
         eng.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
         let g1 = eng.shared.advance_generation(OutputMode::Converted, false);
-        eng.start_live_stream_tap().unwrap();
+        eng.start_live_stream_tap(false).unwrap();
         assert_eq!(eng.validate_virtual_injection_gate(Some(g1)).unwrap(), g1);
 
         // Stop live stream tap -> MUST invalidate g1 immediately!
@@ -1931,7 +2000,7 @@ mod tests {
         assert!(!active && samples.is_empty());
 
         // Rapid restart obtains a fresh generation that passes admission cleanly
-        let g2 = eng.start_live_stream_tap().unwrap();
+        let g2 = eng.start_live_stream_tap(false).unwrap();
         assert!(g2 > g1);
         assert_eq!(eng.validate_virtual_injection_gate(Some(g2)).unwrap(), g2);
     }
@@ -1941,7 +2010,7 @@ mod tests {
         let eng = AudioEngine::new();
         eng.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
         eng.shared.advance_generation(OutputMode::Converted, false);
-        eng.start_live_stream_tap().unwrap();
+        eng.start_live_stream_tap(false).unwrap();
 
         eng.start_phrase_capture().unwrap();
         eng.cancel_phrase_capture();
@@ -1950,5 +2019,48 @@ mod tests {
             eng.shared.live_tap_buf.lock().unwrap().is_some(),
             "PTT cancellation must NOT remove an active hands-free tap"
         );
+    }
+
+    #[test]
+    fn preview_only_tap_captures_while_muted_while_virtual_tap_requires_converted_mode() {
+        let eng = AudioEngine::new();
+        eng.shared.telemetry.lock().unwrap().status = EngineStatus::Running;
+        // Default fresh launch starts with virtual cable Muted
+        assert_eq!(eng.shared.current_mode(), OutputMode::Muted);
+
+        // Virtual-call tap (allow_when_muted=false) MUST refuse to start while Muted
+        let virtual_err = eng.start_live_stream_tap(false).unwrap_err();
+        assert!(
+            matches!(virtual_err, AudioError::RoutingConflict(_)),
+            "virtual tap must reject Muted mode, got {virtual_err:?}"
+        );
+
+        // Explicit local preview-only tap (allow_when_muted=true) starts cleanly while Muted
+        let gen = eng.start_live_stream_tap(true).unwrap();
+        assert_eq!(eng.shared.current_mode(), OutputMode::Muted);
+        assert!(eng.shared.live_tap_active.load(Ordering::Acquire));
+        assert!(eng.shared.live_tap_allow_when_muted.load(Ordering::Acquire));
+
+        // Virtual cable injection gate MUST STILL reject virtual transmission while Muted!
+        assert!(matches!(
+            eng.validate_virtual_injection_gate(Some(gen)),
+            Err(AudioError::RoutingConflict(_))
+        ));
+
+        // Simulate capture frame pushed in Muted mode under preview-only tap
+        {
+            let mut guard = eng.shared.live_tap_buf.lock().unwrap();
+            let tap = guard.as_mut().unwrap();
+            assert!(tap.allow_when_muted);
+            tap.blocks.push_back(LiveTapBlock {
+                generation: gen,
+                seq: 1,
+                samples: [0.5_f32; RNNOISE_FRAME_SIZE],
+            });
+        }
+        let (polled, polled_gen, active, _) = eng.poll_live_stream_audio();
+        assert!(active);
+        assert_eq!(polled_gen, gen);
+        assert_eq!(polled.len(), RNNOISE_FRAME_SIZE);
     }
 }
