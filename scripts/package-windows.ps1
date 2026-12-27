@@ -2,7 +2,8 @@
 # Builds locked release binaries for BOTH processes (`accentflow.exe` + `audio-daemon.exe`),
 # bundles license/attribution files, generates SHA-256 checksums, and stages a standalone ZIP.
 param(
-    [string]$OutDir = "dist-release"
+    [string]$OutDir = "dist-release",
+    [switch]$AllowDirty
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,6 +11,11 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
+    $dirty = git status --porcelain
+    if (-not $AllowDirty -and $dirty) {
+        throw "Working tree has uncommitted changes. Commit first so BUILD-INFO.txt and packaged README.md match a clean HEAD (or pass -AllowDirty for local testing)."
+    }
+
     Write-Host "=== 1. Frontend Build (npm run build) ===" -ForegroundColor Cyan
     npm ci
     if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
@@ -36,20 +42,22 @@ try {
         Copy-Item $src (Join-Path $stageDir $doc)
     }
 
-    # Record build provenance (toolchain versions + commit SHA)
+    # Record build provenance (toolchain versions + commit SHA + clean-tree status)
     $rustcVer = (rustc --version)
     $cargoVer = (cargo --version)
     $gitRev = (git rev-parse HEAD)
+    $treeState = if ($dirty) { "dirty" } else { "clean" }
     @(
         "AccentFlow Windows x64 Portable Build"
         "Commit: $gitRev"
+        "Tree:   $treeState"
         "Rustc:  $rustcVer"
         "Cargo:  $cargoVer"
         "Command: cargo build --release --locked --bin audio-daemon --bin accentflow"
         "Note: External FFmpeg (optional for MP3/MP4) and local ONNX packs are downloaded/provided separately."
     ) | Set-Content (Join-Path $stageDir "BUILD-INFO.txt")
 
-    # Compute SHA-256 checksums
+    # Compute SHA-256 checksums for the exact 7 payload files
     $sums = Get-ChildItem $stageDir -File | Sort-Object Name | ForEach-Object {
         $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$h  $($_.Name)"
@@ -62,6 +70,7 @@ try {
 
     $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "Staged portable release: $zipPath" -ForegroundColor Green
+    Write-Host "Commit: $gitRev ($treeState)" -ForegroundColor Green
     Write-Host "ZIP SHA-256: $zipHash" -ForegroundColor Green
 } finally {
     Pop-Location

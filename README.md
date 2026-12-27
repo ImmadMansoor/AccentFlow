@@ -11,15 +11,15 @@ Convert Indian / regional English into crisp, commercial-safe **British (`en-GB`
 
 ---
 
-## Performance & Timing Boundaries (Windows x86-64 Laptop CPU, `0 MB` GPU VRAM)
+## Performance & Timing Boundaries (Windows x86-64 Laptop CPU, `0 MiB` GPU VRAM)
 
-| Mode | Reported Metric & Exact Measurement Boundary | RAM / VRAM |
+| Mode | Reported Metric & Exact Measurement Boundary | RAM / VRAM (`MiB` = 1,048,576 B) |
 | :--- | :--- | :--- |
-| **Live Broadcast Mic Cleaner** (`audio-daemon.exe`) | **Estimated local DSP/buffer budget:** **`31.5 ms`** local DSP (10 ms capture + 17.5 ms RNNoise + 4 ms framing) / **`57.0 ms`** w/ Virtual Cable ASRC (`0` xruns; excludes call app & network) | **`11.8 MB` measured** portable idle / `~17 MB` active · **`0 MB` VRAM** |
-| **Push-to-Speak Phrase Mode** (British RP `stuart_bell`) | **Warm post-release conversion time:** **`1.28 s`** WAV→WAV (`218 ms` Parakeet-TDT ASR + `1,056 ms` Zero-Copy Pocket TTS on Pass 2 warm cache in `smoke_dub`; excludes speaking/hold duration & playback buffering) | `~1.2–1.5 GB` warm RAM · **`0 MB` VRAM** |
-| **Studio Accent Transcription** (Parakeet-TDT 0.6B v2 INT8) | **`4.71×` faster than real-time** on 1-min repeated speech (`bench_memory`, `12.73 s`) / **`2.71×`** on short clips w/ word timestamps & glossary flags | **`799.6 MB` measured peak** (`40.6 MB` after unload) · **`0 MB` VRAM** |
-| **Studio British/US Dubbing** (Fast Mode: Pocket TTS + Aligner + `flacenc`) | Pure-Rust 48 kHz mono `.WAV` / `.FLAC` + FFmpeg `.MP3` / `.MP4` video remux (strict video-end boundary guard) | **Measured OS Peak Working Set (`bench_memory`):** `996 MB` (1 min + AudioSeal) · `1,080 MB` (10 min) · `1,707 MB` (20 min) · **`0 MB` VRAM** |
-| **Studio Quality Mode** (Opt-in HTDemucs v4 music separation) | Optional add-on pack (not measured locally in `bench_memory` when uninstalled; ≤20 min recommended on 8 GB PCs) | Unmeasured locally (opt-in) · **`0 MB` VRAM** |
+| **Live Broadcast Mic Cleaner** (`audio-daemon.exe`) | **Estimated local DSP/buffer budget:** **`31.5 ms`** local DSP (10 ms capture + 17.5 ms RNNoise + 4 ms framing) / **`57.0 ms`** w/ Virtual Cable ASRC (`0` xruns; excludes call app & network) | **`11.8 MiB` measured** local portable smoke idle / `~17 MiB` active · **`0 MiB` VRAM** |
+| **Push-to-Speak Phrase Mode** (British RP `stuart_bell`) | **Warm post-release conversion time:** **`1.28 s`** WAV→WAV (`218 ms` Parakeet-TDT ASR + `1,056 ms` Zero-Copy Pocket TTS on Pass 2 warm cache in `smoke_dub`; excludes speaking/hold duration & playback buffering) | `~1.2–1.5 GiB` warm RAM · **`0 MiB` VRAM** |
+| **Studio Accent Transcription** (Parakeet-TDT 0.6B v2 INT8) | **`5.40×` faster than real-time** on 1-min repeated speech (`bench_memory --mode asr`, `11.11 s`) / **`2.71×`** on short clips w/ word timestamps & glossary flags | **`796.9 MiB` single-process peak** (`37.6 MiB` after unload) · **`0 MiB` VRAM** |
+| **Studio British/US Dubbing** (Fast Mode: repeated-phrase align + FLAC/WAV export) | Pure-Rust 48 kHz mono `.WAV` / `.FLAC` + FFmpeg `.MP3` / `.MP4` video remux (strict video-end boundary guard). Timings in `bench_memory` cover post-synthesis align + export, not full dubbing synthesis. | **Independent per-process `accentflow-ai` OS Peak Working Set (`bench_memory`):** `991.2 MiB` (`--mode 1m`, w/ AudioSeal) · `1,074.8 MiB` (`--mode 10m`) · `1,700.2 MiB` (`--mode 20m`) *(excludes UI WebView2 & daemon RAM)* · **`0 MiB` VRAM** |
+| **Studio Quality Mode** (Opt-in HTDemucs v4 music separation) | Optional add-on pack (uninstalled / unmeasured locally; ≤20 min recommended on 8 GiB PCs) | Unmeasured locally (opt-in) · **`0 MiB` VRAM** |
 
 *Note: External LGPL `ffmpeg`/`ffprobe` (optional for `.mp3`/`.mp4` video remux) and downloaded ONNX model packs are installed separately from the pure-Rust Cargo workspace.*
 
