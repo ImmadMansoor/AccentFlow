@@ -23,7 +23,7 @@ use accentflow_protocol::{
     DaemonCommand, DaemonResponse, DeviceList, DiagnosticsReport, DspConfig, DubExportFormat,
     HandsFreeLifecycleState, HandsFreeSessionSnapshot, LivePhraseResult, LiveTelemetry,
     ModelPackStatus, OutputMode, StudioDubResult, StudioTranscript, TranscriptSegment,
-    VideoOverrunPolicy, DAEMON_PIPE_NAME,
+    VideoOverrunPolicy, VirtualCableLoopbackResult, DAEMON_PIPE_NAME,
 };
 use handsfree::{
     default_downsampler_factory, BoxFuture, ClauseConvertError, HandsFreeBackend,
@@ -117,7 +117,10 @@ async fn open_daemon_pipe_with_busy_retry() -> Result<tokio::net::windows::named
     Err(PipeIpcError::PipeBusy("Daemon pipe busy".into()))
 }
 
-async fn send_raw_classified(cmd: &DaemonCommand) -> Result<DaemonResponse, PipeIpcError> {
+async fn send_raw_classified_with_timeout(
+    cmd: &DaemonCommand,
+    read_timeout: Duration,
+) -> Result<DaemonResponse, PipeIpcError> {
     let client = open_daemon_pipe_with_busy_retry().await?;
 
     let (reader, mut writer) = tokio::io::split(client);
@@ -135,7 +138,7 @@ async fn send_raw_classified(cmd: &DaemonCommand) -> Result<DaemonResponse, Pipe
         .map_err(|e| PipeIpcError::PostSend(format!("Pipe flush failed: {e}")))?;
 
     let mut lines = BufReader::new(reader).lines();
-    let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+    let line = tokio::time::timeout(read_timeout, lines.next_line())
         .await
         .map_err(|_| PipeIpcError::PostSend("Daemon IPC timeout".to_string()))?
         .map_err(|e| PipeIpcError::PostSend(format!("Pipe read failed: {e}")))?
@@ -143,6 +146,10 @@ async fn send_raw_classified(cmd: &DaemonCommand) -> Result<DaemonResponse, Pipe
 
     serde_json::from_str::<DaemonResponse>(&line)
         .map_err(|e| PipeIpcError::PostSend(format!("Bad IPC response: {e}")))
+}
+
+async fn send_raw_classified(cmd: &DaemonCommand) -> Result<DaemonResponse, PipeIpcError> {
+    send_raw_classified_with_timeout(cmd, Duration::from_secs(3)).await
 }
 
 async fn send_raw_once(cmd: &DaemonCommand) -> Result<DaemonResponse, String> {
@@ -278,6 +285,39 @@ async fn stop_engine() -> Result<LiveTelemetry, String> {
         DaemonResponse::Telemetry(t) => Ok(t),
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected response to StopEngine".into()),
+    }
+}
+
+const VBCABLE_OFFICIAL_URL: &str = "https://vb-audio.com/Cable/";
+
+#[tauri::command]
+fn open_vbcable_download_page() -> Result<(), String> {
+    Command::new("cmd")
+        .args(["/C", "start", "", VBCABLE_OFFICIAL_URL])
+        .spawn()
+        .map_err(|e| format!("Failed to open browser for VB-Cable download: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn test_virtual_cable_loopback(
+    output_id: Option<String>,
+) -> Result<VirtualCableLoopbackResult, String> {
+    let cmd = DaemonCommand::TestVirtualCableLoopback { output_id };
+    let resp = match send_raw_classified_with_timeout(&cmd, Duration::from_secs(8)).await {
+        Ok(r) => r,
+        Err(PipeIpcError::DaemonAbsent(first_err)) => {
+            ensure_daemon_running(first_err).await?;
+            send_raw_classified_with_timeout(&cmd, Duration::from_secs(8))
+                .await
+                .map_err(PipeIpcError::into_message)?
+        }
+        Err(other) => return Err(other.into_message()),
+    };
+    match resp {
+        DaemonResponse::VirtualCableLoopback(res) => Ok(res),
+        DaemonResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response to TestVirtualCableLoopback".into()),
     }
 }
 
@@ -1141,6 +1181,8 @@ pub fn run() {
             stop_engine,
             set_output_mode,
             cancel_converted_playback,
+            open_vbcable_download_page,
+            test_virtual_cable_loopback,
             start_studio_recording,
             stop_studio_recording,
             run_mic_test,

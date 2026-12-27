@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Circle,
+  ExternalLink,
   Headphones,
   Mic,
   Play,
@@ -41,6 +42,7 @@ interface Props {
   onRunMicTest: () => void;
   onReplayMicTest: () => void;
   onRefreshDevices: () => void;
+  onOpenVbCableDownload: () => void;
 }
 
 const PRESET_META: { id: DspPreset; label: string; desc: string }[] = [
@@ -67,6 +69,7 @@ export const LiveMicView: React.FC<Props> = ({
   onRunMicTest,
   onReplayMicTest,
   onRefreshDevices,
+  onOpenVbCableDownload,
 }) => {
   const isRunning = telemetry.status === "running";
   const isTestBusy =
@@ -317,6 +320,25 @@ export const LiveMicView: React.FC<Props> = ({
                     {item.title}
                   </div>
                   <p className="leading-relaxed text-slate-300/90">{item.detail}</p>
+                  {!diagnostics.vb_cable_detected &&
+                    item.title.toLowerCase().includes("virtual microphone") && (
+                      <div className="mt-2.5 flex flex-wrap gap-2">
+                        <button
+                          onClick={onOpenVbCableDownload}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-cyan-400"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          Download VB-Cable (Free)
+                        </button>
+                        <button
+                          onClick={onRefreshDevices}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          Re-check Devices
+                        </button>
+                      </div>
+                    )}
                 </div>
               ))}
               {!diagnostics && (

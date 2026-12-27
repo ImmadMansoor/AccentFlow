@@ -364,7 +364,23 @@ pub enum DaemonCommand {
         samples: Vec<f32>,
         is_final: bool,
     },
+    /// Explicit user-triggered local loopback check (`CABLE Input -> CABLE Output`).
+    TestVirtualCableLoopback {
+        output_id: Option<String>,
+    },
     Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualCableLoopbackResult {
+    pub passed: bool,
+    pub cable_in_name: String,
+    pub cable_out_name: String,
+    pub peak_amplitude: f32,
+    pub tone_amplitude: f32,
+    pub render_stream_healthy: bool,
+    pub render_frames_submitted: u64,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +406,7 @@ pub enum DaemonResponse {
         #[serde(default)]
         dropped_blocks: u64,
     },
+    VirtualCableLoopback(VirtualCableLoopbackResult),
     Ok { message: String },
     Error { message: String },
 }

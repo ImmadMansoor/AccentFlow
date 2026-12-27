@@ -310,6 +310,15 @@ fn handle_command(
                 },
             }
         }
+        DaemonCommand::TestVirtualCableLoopback { output_id } => {
+            let mut guard = engine.lock().unwrap();
+            match guard.test_virtual_cable_loopback(output_id) {
+                Ok(res) => DaemonResponse::VirtualCableLoopback(res),
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         DaemonCommand::Shutdown => {
             engine.lock().unwrap().stop();
             shutdown.store(true, Ordering::SeqCst);

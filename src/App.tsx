@@ -309,6 +309,33 @@ export const App: React.FC = () => {
     }
   };
 
+  // Safely starts the capture engine in Muted cable mode (never auto-enables Enhanced passthrough!).
+  const handleEnsureEngineStartedMuted = async () => {
+    if (!isTauriRuntime()) return;
+    if (telemetry.status === "running" || telemetry.status === "recovering_hot_plug") return;
+    const tel = await daemonApi.startEngine(
+      selectedInputId || null,
+      selectedOutputId || null,
+      false
+    );
+    setTelemetry(tel);
+    setVirtualRouting(false);
+    const diag = await daemonApi.getDiagnostics();
+    setDiagnostics(diag);
+  };
+
+  const handleOpenVbCableDownload = async () => {
+    if (!isTauriRuntime()) {
+      window.open("https://vb-audio.com/Cable/", "_blank", "noopener,noreferrer");
+      return;
+    }
+    try {
+      await daemonApi.openVbCableDownload();
+    } catch (err) {
+      setTelemetry((prev) => ({ ...prev, last_error: String(err) }));
+    }
+  };
+
   const handleReplayMicTest = async () => {
     if (!isTauriRuntime()) return;
     try {
@@ -517,6 +544,7 @@ export const App: React.FC = () => {
               onRunMicTest={handleRunMicTest}
               onReplayMicTest={handleReplayMicTest}
               onRefreshDevices={refreshDevicesAndDiagnostics}
+              onOpenVbCableDownload={handleOpenVbCableDownload}
             />
           </div>
 
@@ -535,6 +563,9 @@ export const App: React.FC = () => {
                 setHandsFreeSnapshot(snap);
                 setHandsFreeSnapshotKnown(true);
               }}
+              onEnsureEngineStartedMuted={handleEnsureEngineStartedMuted}
+              onRefreshDevices={refreshDevicesAndDiagnostics}
+              onOpenVbCableDownload={handleOpenVbCableDownload}
               onSetOutputMode={handleSetOutputMode}
               onCancelPlayback={handleCancelConvertedPlayback}
             />

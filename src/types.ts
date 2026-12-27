@@ -98,6 +98,17 @@ export interface DiagnosticsReport {
   items: DiagnosticItem[];
 }
 
+export interface VirtualCableLoopbackResult {
+  passed: boolean;
+  cable_in_name: string;
+  cable_out_name: string;
+  peak_amplitude: number;
+  tone_amplitude: number;
+  render_stream_healthy: boolean;
+  render_frames_submitted: number;
+  detail: string;
+}
+
 export const PRESET_CONFIGS: Record<DspPreset, DspConfig> = {
   studio_broadcast: {
     preset: "studio_broadcast",

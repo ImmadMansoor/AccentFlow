@@ -19,6 +19,7 @@ import type {
   TranscriptSegment,
   TranscriptionProgressEvent,
   VideoOverrunPolicy,
+  VirtualCableLoopbackResult,
 } from "./types";
 
 export const isTauriRuntime = (): boolean =>
@@ -45,6 +46,9 @@ export const daemonApi = {
   setOutputMode: (mode: OutputMode, outputId: string | null) =>
     invoke<LiveTelemetry>("set_output_mode", { mode, outputId }),
   cancelConvertedPlayback: () => invoke<LiveTelemetry>("cancel_converted_playback"),
+  openVbCableDownload: () => invoke<void>("open_vbcable_download_page"),
+  testVirtualCableLoopback: (outputId: string | null) =>
+    invoke<VirtualCableLoopbackResult>("test_virtual_cable_loopback", { outputId }),
   startStudioRecording: () => invoke<LiveTelemetry>("start_studio_recording"),
   stopStudioRecording: () => invoke<LiveTelemetry>("stop_studio_recording"),
   runMicTest: (durationSecs: number, playbackDeviceId: string | null) =>

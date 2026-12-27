@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use accentflow_dsp::{BroadcastDspChain, StudioWavRecorder};
 use accentflow_protocol::{
-    DspConfig, EngineStatus, LiveTelemetry, MicTestPhase, OutputMode, CANONICAL_SAMPLE_RATE,
-    RNNOISE_FRAME_SIZE,
+    DspConfig, EngineStatus, LiveTelemetry, MicTestPhase, OutputMode, VirtualCableLoopbackResult,
+    CANONICAL_SAMPLE_RATE, RNNOISE_FRAME_SIZE,
 };
 use ringbuf::traits::{Producer, Split};
 use ringbuf::HeapRb;
@@ -20,7 +20,7 @@ use wasapi::{
     get_default_device, Device, DeviceCollection, Direction, SampleType, ShareMode, WaveFormat,
 };
 
-use crate::devices::is_virtual_cable_name;
+use crate::devices::{is_preferred_stereo_virtual_cable, is_virtual_cable_name, list_audio_devices};
 use crate::mixer::{
     ExclusiveOutputMixer, StreamingToCanonicalResampler, CONVERTED_RINGBUF_CAPACITY_SAMPLES,
     RINGBUF_CAPACITY_SAMPLES,
@@ -1015,6 +1015,224 @@ impl AudioEngine {
 
         Ok(())
     }
+
+    /// Explicit user-triggered local virtual cable check (`CABLE Input -> CABLE Output`):
+    /// Plays a short 440 Hz tone through the live `OutputMode::Converted` render path (never speakers)
+    /// while capturing `CABLE Output`, proving locally whether audio traverses VB-Cable.
+    pub fn test_virtual_cable_loopback(
+        &mut self,
+        output_id: Option<String>,
+    ) -> Result<VirtualCableLoopbackResult, AudioError> {
+        let devs = list_audio_devices();
+        let requested = output_id.filter(|s| !s.trim().is_empty());
+        let cable_in = requested
+            .as_deref()
+            .and_then(|id| devs.outputs.iter().find(|d| d.id == id))
+            .or_else(|| {
+                devs.outputs
+                    .iter()
+                    .find(|d| is_preferred_stereo_virtual_cable(&d.name))
+            })
+            .or_else(|| devs.outputs.iter().find(|d| d.is_virtual_cable))
+            .ok_or_else(|| {
+                AudioError::DeviceNotFound(
+                    "No VB-Cable render endpoint (CABLE Input) detected. Install VB-Cable first."
+                        .into(),
+                )
+            })?
+            .clone();
+
+        let cable_out = devs
+            .inputs
+            .iter()
+            .find(|d| d.name.to_lowercase().contains("cable output"))
+            .ok_or_else(|| {
+                AudioError::DeviceNotFound(
+                    "No VB-Cable capture endpoint (CABLE Output) detected. Check Windows Sound Recording devices."
+                        .into(),
+                )
+            })?
+            .clone();
+
+        let prev_tel = self.get_telemetry();
+        let was_running = prev_tel.status == EngineStatus::Running
+            || prev_tel.status == EngineStatus::RecoveringHotPlug;
+        let prev_mode = prev_tel.output_mode;
+
+        if !was_running {
+            self.start(prev_tel.active_input_id.clone(), Some(cable_in.id.clone()), false)?;
+        }
+        self.set_output_mode(OutputMode::Converted, Some(cable_in.id.clone()))?;
+
+        let cap_stop = Arc::new(AtomicBool::new(false));
+        let cap_buf = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let cap_sr = Arc::new(Mutex::new(CANONICAL_SAMPLE_RATE));
+        let cap_err = Arc::new(Mutex::new(Option::<String>::None));
+
+        let cap_handle = {
+            let id = cable_out.id.clone();
+            let stop_c = Arc::clone(&cap_stop);
+            let buf_c = Arc::clone(&cap_buf);
+            let sr_c = Arc::clone(&cap_sr);
+            let err_c = Arc::clone(&cap_err);
+            thread::Builder::new()
+                .name("accentflow-vbcable-test-cap".into())
+                .spawn(move || {
+                    if let Err(e) = capture_loopback_endpoint(&id, &stop_c, &buf_c, &sr_c) {
+                        *err_c.lock().unwrap() = Some(e.to_string());
+                    }
+                })
+                .map_err(|e| AudioError::Wasapi(e.to_string()))?
+        };
+
+        thread::sleep(Duration::from_millis(120));
+
+        // Synthesize a 0.55 s 440 Hz test tone @ 24 kHz (same rate as Pocket TTS)
+        let sr_in = 24_000u32;
+        let n = (sr_in as f32 * 0.55) as usize;
+        let mut tone = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / sr_in as f32;
+            let env = if i < 240 {
+                i as f32 / 240.0
+            } else if i + 240 > n {
+                (n - i) as f32 / 240.0
+            } else {
+                1.0
+            };
+            tone.push(0.45 * env * (2.0 * std::f32::consts::PI * 440.0 * t).sin());
+        }
+
+        let gen = self.shared.current_generation();
+        let push_res = self.push_converted_pcm(gen, sr_in, &tone, true);
+        thread::sleep(Duration::from_millis(820));
+
+        cap_stop.store(true, Ordering::Release);
+        let _ = cap_handle.join();
+
+        let tel_after = self.get_telemetry();
+
+        // Restore safe state: mute if previously muted, stop if previously stopped (never auto-enable Enhanced!)
+        if !was_running {
+            self.stop();
+        } else if prev_mode == OutputMode::Muted {
+            let _ = self.set_output_mode(OutputMode::Muted, None);
+        }
+
+        push_res?;
+        if let Some(err) = cap_err.lock().unwrap().take() {
+            return Err(AudioError::Wasapi(format!(
+                "Failed to capture from '{}': {err}",
+                cable_out.name
+            )));
+        }
+
+        let captured = cap_buf.lock().unwrap().clone();
+        let sr_out = *cap_sr.lock().unwrap();
+        let peak_amplitude = captured.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        let tone_amplitude = goertzel_amplitude(&captured, sr_out, 440.0);
+        let passed =
+            peak_amplitude > 0.12 && tone_amplitude > 0.06 && tel_after.render_stream_healthy;
+
+        let detail = if passed {
+            format!(
+                "Local VB-Cable loopback PASSED (peak {:.2}, 440 Hz {:.2}). Next, select '{}' as your Input Device in Discord/Zoom and run Discord's Mic Test.",
+                peak_amplitude, tone_amplitude, cable_out.name
+            )
+        } else {
+            format!(
+                "Local VB-Cable loopback did NOT detect the 440 Hz tone on '{}' (peak {:.3}, 440 Hz {:.3}, stream_healthy={}). Check that CABLE Input/Output are enabled, unmuted in Windows Sound Settings, and reboot if VB-Cable was just installed.",
+                cable_out.name, peak_amplitude, tone_amplitude, tel_after.render_stream_healthy
+            )
+        };
+
+        Ok(VirtualCableLoopbackResult {
+            passed,
+            cable_in_name: cable_in.name,
+            cable_out_name: cable_out.name,
+            peak_amplitude,
+            tone_amplitude,
+            render_stream_healthy: tel_after.render_stream_healthy,
+            render_frames_submitted: tel_after.render_frames_submitted,
+            detail,
+        })
+    }
+}
+
+fn goertzel_amplitude(samples: &[f32], sr: u32, target_hz: f32) -> f32 {
+    let n = samples.len() as f32;
+    if n < 1.0 {
+        return 0.0;
+    }
+    let mut re = 0.0_f32;
+    let mut im = 0.0_f32;
+    for (i, &s) in samples.iter().enumerate() {
+        let angle = 2.0 * std::f32::consts::PI * target_hz * (i as f32) / (sr as f32);
+        re += s * angle.cos();
+        im -= s * angle.sin();
+    }
+    (re * re + im * im).sqrt() * (2.0 / n)
+}
+
+fn capture_loopback_endpoint(
+    capture_id: &str,
+    stop: &AtomicBool,
+    out_buf: &Mutex<Vec<f32>>,
+    out_sr: &Mutex<u32>,
+) -> Result<(), AudioError> {
+    let _ = wasapi::initialize_mta();
+    let dev = find_explicit_device(&Direction::Capture, capture_id)?;
+    let mut client = dev
+        .get_iaudioclient()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    let fmt = client
+        .get_mixformat()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    let sr = fmt.get_samplespersec();
+    *out_sr.lock().unwrap() = sr;
+    let ch = fmt.get_nchannels() as usize;
+    let block_align = fmt.get_blockalign() as usize;
+    let is_float = fmt.get_subformat().ok() == Some(SampleType::Float);
+    let bps = (fmt.get_bitspersample() / 8).max(1) as usize;
+    let (def_period, _) = client
+        .get_periods()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    client
+        .initialize_client(&fmt, def_period, &Direction::Capture, &ShareMode::Shared, false)
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    let ev = client
+        .set_get_eventhandle()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    let cap = client
+        .get_audiocaptureclient()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+    client
+        .start_stream()
+        .map_err(|e| AudioError::Wasapi(e.to_string()))?;
+
+    let mut raw = VecDeque::<u8>::with_capacity(block_align * 1024);
+    while !stop.load(Ordering::Acquire) {
+        let _ = ev.wait_for_event(40);
+        if cap.read_from_device_to_deque(&mut raw).is_err() {
+            continue;
+        }
+        let mut mono_batch = Vec::new();
+        while raw.len() >= block_align {
+            let mut sum = 0.0_f32;
+            for c in 0..ch {
+                let s = decode_sample(&mut raw, bps, is_float);
+                if c < 2 {
+                    sum += s;
+                }
+            }
+            mono_batch.push(sum / ch.min(2).max(1) as f32);
+        }
+        if !mono_batch.is_empty() {
+            out_buf.lock().unwrap().extend_from_slice(&mono_batch);
+        }
+    }
+    let _ = client.stop_stream();
+    Ok(())
 }
 
 impl Drop for AudioEngine {
