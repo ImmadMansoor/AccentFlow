@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
-  ArrowRightLeft,
   CheckCircle2,
   Clock,
   Download,
@@ -15,7 +14,6 @@ import {
   Mic,
   Play,
   Radio,
-  RefreshCw,
   ShieldCheck,
   Volume2,
   VolumeX,
@@ -38,6 +36,8 @@ interface Props {
   downloads: ModelDownloads;
   devices: DeviceList;
   telemetry: LiveTelemetry;
+  selectedInputId: string;
+  onSelectInput: (id: string) => void;
   selectedOutputId: string;
   handsFreeSnapshot: HandsFreeSessionSnapshot;
   handsFreeSnapshotKnown: boolean;
@@ -58,6 +58,8 @@ export const LivePhraseView: React.FC<Props> = ({
   downloads,
   devices,
   telemetry,
+  selectedInputId,
+  onSelectInput,
   selectedOutputId,
   handsFreeSnapshot,
   handsFreeSnapshotKnown,
@@ -95,6 +97,12 @@ export const LivePhraseView: React.FC<Props> = ({
   const handsFreeTransitioning =
     handsFreeState === "starting" || handsFreeState === "stopping";
 
+  useEffect(() => {
+    if (handsFreeSnapshot.state === "running" && handsFreeSnapshot.voice_id) {
+      setDestination(handsFreeSnapshot.route_to_virtual ? "live_call" : "practice");
+    }
+  }, [handsFreeSnapshot]);
+
   const routeToVirtual = destination === "live_call";
   const previewOnSpeakers = destination === "practice" ? true : monitorOnHeadphones;
 
@@ -116,7 +124,27 @@ export const LivePhraseView: React.FC<Props> = ({
   const activeCableId = selectedOutputId || telemetry.active_output_id || "";
   const activeCable = devices.outputs.find((o) => o.id === activeCableId && o.is_virtual_cable);
   const hasExplicitVirtualCable = Boolean(activeCable);
-  const activeCableName = activeCable?.name ?? "No available virtual cable";
+  const needsCable = routeToVirtual && !hasExplicitVirtualCable;
+  const needsModels = !modelStatus?.all_phase3_ready;
+  const [startingSession, setStartingSession] = useState(false);
+  const [scanFailed, setScanFailed] = useState(false);
+
+  useEffect(() => {
+    if (!isActiveTab || !needsCable || !isTauriRuntime()) return;
+    let active = true;
+    let timer: number;
+    async function checkCable() {
+      try {
+        await onRefreshDevices();
+        if (active) setScanFailed(false);
+      } catch {
+        if (active) setScanFailed(true);
+      }
+      if (active) timer = window.setTimeout(checkCable, 5000);
+    }
+    void checkCable();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [isActiveTab, needsCable, onRefreshDevices]);
   const virtualModeConflict = routeToVirtual && (
     !activeCable || telemetry.output_mode !== "converted" || telemetry.active_output_id !== activeCableId
   );
@@ -275,18 +303,13 @@ export const LivePhraseView: React.FC<Props> = ({
     return download("core");
   };
 
-  const handleToggleWarmup = async () => {
+  const handleUnload = async () => {
     if (!isTauriRuntime() || warming) return;
     setErrorMsg(null);
     setWarming(true);
     try {
-      if (engineWarm) {
-        await daemonApi.unloadLivePhrase();
-        setEngineWarm(false);
-      } else {
-        await daemonApi.warmupLivePhrase();
-        setEngineWarm(true);
-      }
+      await daemonApi.unloadLivePhrase();
+      setEngineWarm(false);
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
@@ -295,7 +318,7 @@ export const LivePhraseView: React.FC<Props> = ({
   };
 
   const handleSelectDestination = async (next: LiveDestination) => {
-    if (switchingMode || handsFreeTransitioning || testingCable || preparingLive) return;
+    if (switchingMode || handsFreeTransitioning || testingCable || preparingLive || startingSession) return;
     setErrorMsg(null);
 
     // Leaving Live Call invalidates any held take, stops active Hands-Free, and flushes/mutes the cable.
@@ -327,9 +350,7 @@ export const LivePhraseView: React.FC<Props> = ({
         await onSetOutputMode("muted");
       } else {
         if (!hasExplicitVirtualCable) {
-          setErrorMsg(
-            "No Virtual Microphone (VB-Cable) detected. Install VB-Cable and click Refresh in Broadcast Mic to use Live Call mode."
-          );
+          setDestination(next);
           return;
         }
         await onSetOutputMode("converted", activeCableId);
@@ -341,19 +362,6 @@ export const LivePhraseView: React.FC<Props> = ({
           ? `Could not switch Virtual Cable to Live Call mode: ${e}`
           : `Could not mute Virtual Cable for Practice mode: ${e}`
       );
-    } finally {
-      setSwitchingMode(false);
-    }
-  };
-
-  const handleSwitchVirtualToConverted = async () => {
-    if (!isTauriRuntime() || switchingMode) return;
-    setErrorMsg(null);
-    setSwitchingMode(true);
-    try {
-      await onSetOutputMode("converted", activeCableId || null);
-    } catch (e) {
-      setErrorMsg(`Could not switch virtual cable to Converted mode: ${e}`);
     } finally {
       setSwitchingMode(false);
     }
@@ -371,7 +379,7 @@ export const LivePhraseView: React.FC<Props> = ({
       if (targetDest === "live_call") {
         if (!hasExplicitVirtualCable) {
           throw new Error(
-            "No Virtual Microphone (VB-Cable) detected. Download & install VB-Cable below first."
+            "No Virtual Microphone (VB-Cable) detected. Install VB-CABLE using the link above."
           );
         }
         if (virtualModeConflict || !engineRunning) {
@@ -408,7 +416,9 @@ export const LivePhraseView: React.FC<Props> = ({
   };
 
   const handleToggleHandsFree = async () => {
-    if (!isTauriRuntime() || handsFreeTransitioning || switchingMode || preparingLive || testingCable) return;
+    if (!isTauriRuntime() || handsFreeTransitioning || switchingMode || preparingLive || testingCable || startingSession) return;
+    if (!handsFreeActive && (needsCable || needsModels)) return;
+    setStartingSession(true);
     setErrorMsg(null);
     setHandsFreeWarning(null);
     try {
@@ -442,6 +452,8 @@ export const LivePhraseView: React.FC<Props> = ({
     } catch (e) {
       setErrorMsg(`Hands-Free toggle failed: ${e}`);
       await onRefreshHandsFreeSnapshot().catch(() => {});
+    } finally {
+      setStartingSession(false);
     }
   };
 
@@ -471,7 +483,7 @@ export const LivePhraseView: React.FC<Props> = ({
     if (practiceConflict || testingCable || switchingMode || preparingLive) return;
     if (virtualModeConflict) {
       setErrorMsg(
-        "Switch Virtual Cable Output Mode to 'Converted Accent' first so original speech cannot leak into the call."
+        "Enable hold to speak to connect the virtual microphone."
       );
       return;
     }
@@ -508,7 +520,7 @@ export const LivePhraseView: React.FC<Props> = ({
       if (turnId === turnIdRef.current) {
         activePointerIdRef.current = null;
         setPhaseSync("idle");
-        setErrorMsg(`Start Live Mic Engine first in Broadcast Mic tab (${err})`);
+        setErrorMsg(`Couldn’t start recording. Check your microphone and try again. ${err}`);
       }
     }
   };
@@ -551,6 +563,13 @@ export const LivePhraseView: React.FC<Props> = ({
   const latest = history[0] ?? null;
   const holding = pttPhase === "starting" || pttPhase === "recording";
   const converting = pttPhase === "finishing";
+  const busy = switchingMode || preparingLive || testingCable || warming || startingSession || handsFreeTransitioning;
+  const mic = devices.inputs.find(input => engineRunning && telemetry.active_input_id
+    ? input.id === telemetry.active_input_id
+    : selectedInputId ? input.id === selectedInputId : input.is_default);
+  const invalidMic = mic?.is_virtual_cable || (!engineRunning && !!selectedInputId && !mic);
+  const canHold = engineRunning && engineWarm && !virtualModeConflict;
+  const showSetup = !handsFreeActive && (needsModels || needsCable);
   const captureSecs = telemetry.phrase_capturing ? telemetry.phrase_capture_seconds : 0;
   const remainingSecs = Math.max(0, MAX_PHRASE_SECS - captureSecs);
 
@@ -568,8 +587,8 @@ export const LivePhraseView: React.FC<Props> = ({
               : "HANDS-FREE → SPEAKERS"
             : telemetry.output_mode === "enhanced"
               ? "ENHANCED MIC"
-              : destination === "live_call" && telemetry.output_mode === "converted"
-                ? "LIVE CALL READY"
+              : destination === "live_call" && !virtualModeConflict && engineRunning
+                ? "CONVERTED AUDIO"
                 : destination === "practice" && telemetry.output_mode === "muted"
                   ? "PRACTICE (CABLE MUTED)"
                   : telemetry.output_mode === "converted"
@@ -579,57 +598,118 @@ export const LivePhraseView: React.FC<Props> = ({
   return (
     <div className="space-y-5">
       <WorkspaceHeader scene="accent" title="Live Phrase Accent"
-        status={handsFreeActive ? routeStatusLabel : engineWarm ? "Engine ready" : "Voice conversion"}
-        active={handsFreeActive || engineWarm}
-        description="Speak a phrase and hear it in a British or American voice.">
-            {!modelStatus?.all_phase3_ready ? (
-              <button
-                onClick={handleDownloadPack}
-                disabled={downloading || !isTauriRuntime()}
-                className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
-              >
-                {downloading ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Downloading…
-                  </>
-                ) : (
-                  <>
-                    <Download className="h-4 w-4" />
-                    Download voice models (~840 MB)
-                  </>
-                )}
-              </button>
-            ) : (
-              <button
-                onClick={handleToggleWarmup}
-                disabled={warming || handsFreeActive || holding || converting}
-                title={
-                  handsFreeActive
-                    ? "Stop Hands-Free Live Streaming before unloading the warm engine."
-                    : undefined
-                }
-                className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                  engineWarm
-                    ? "unload"
-                    : "bg-cyan-500 text-slate-950 hover:bg-cyan-400"
-                }`}
-              >
-                {warming ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : engineWarm ? (
-                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                ) : (
-                  <Flame className="h-4 w-4" />
-                )}
-                {warming
-                  ? "Loading models…"
-                  : engineWarm
-                  ? "Unload models"
-                  : "Warm up voice engine"}
-              </button>
-            )}
+        status={handsFreeActive ? routeStatusLabel : "Choose an output"}
+        active={handsFreeActive}
+        description={routeToVirtual ? "Send converted speech to Discord or Zoom." : "Listen on this computer. No virtual microphone needed."}>
+        <button aria-pressed={!routeToVirtual} disabled={busy || converting || holding || handsFreeActive}
+          onClick={() => void handleSelectDestination("practice")}>
+          <Volume2 /> Practice (Speakers)
+        </button>
+        <button aria-pressed={routeToVirtual} disabled={busy || converting || holding || handsFreeActive}
+          onClick={() => void handleSelectDestination("live_call")}>
+          <Radio /> Live Call (Virtual Mic)
+        </button>
       </WorkspaceHeader>
+
+      <section className="surface setup" aria-label="Voice setup">
+        {needsModels && !handsFreeActive && (
+          <div>
+            <Download />
+            <div>
+              <h3>Get the voices</h3>
+              <p>One download for both modes. You can switch tabs while it finishes.</p>
+            </div>
+            <button onClick={handleDownloadPack} disabled={downloading || !isTauriRuntime() || (!modelStatus && !downloads.error)}>
+              {downloading ? "Downloading…" : !modelStatus && !downloads.error ? "Checking files…" : "Download voice models (~840 MB)"}
+            </button>
+          </div>
+        )}
+        {needsCable && (
+          <div>
+            <ExternalLink />
+            <div>
+              <h3>Install VB-CABLE for calls</h3>
+              <p>On vb-audio.com, download the Windows ZIP, extract it, run Setup as administrator and restart Windows.</p>
+              <p role="status">{scanFailed ? "Couldn’t read your devices. Retrying…" : "AccentFlow checks for the cable automatically."}</p>
+            </div>
+            <button onClick={() => void onOpenVbCableDownload()}>Download VB-CABLE <ExternalLink size={14} /></button>
+          </div>
+        )}
+        {routeToVirtual && activeCable && (
+          <div>
+            <CheckCircle2 />
+            <div>
+              <h3>Virtual microphone detected</h3>
+              <p>In Discord, go to Settings → Voice &amp; Video → Input Device. In Zoom, open Audio → Microphone.
+                Choose <strong>{activeCable.name.toLowerCase().includes("cable input") ? "CABLE Output" : "the recording end of " + activeCable.name}</strong>.</p>
+              <p>Using your laptop mic there sends your original voice, even when AccentFlow is muted.</p>
+            </div>
+          </div>
+        )}
+        {devices.outputs.some(output => output.is_default && output.is_virtual_cable) && (
+          <div role="alert">
+            <AlertTriangle />
+            <div>
+              <h3>Check your Windows sound output</h3>
+              <p>Choose headphones or speakers as your Windows output. A default virtual cable can send computer audio into your call.</p>
+            </div>
+          </div>
+        )}
+        {invalidMic && !handsFreeActive && (
+          <div role="alert">
+            <AlertTriangle />
+            <div>
+              <h3>Choose your laptop or headset microphone</h3>
+              <p>{engineRunning ? "Stop the microphone in Broadcast Mic first. Then choose a physical microphone here." :
+                "Select a connected microphone below. The virtual cable is for the call app."}</p>
+            </div>
+          </div>
+        )}
+        {practiceConflict && !handsFreeActive && (
+          <div role="alert">
+            <AlertTriangle />
+            <div><h3>{routeStatusLabel}</h3><p>Select Practice (Speakers) above to mute the cable before practicing.</p></div>
+          </div>
+        )}
+        {!showSetup && (
+          <div>
+            <Radio />
+            <div>
+              <h3>{handsFreeActive ? "Hands-free session" : "Speak naturally"}</h3>
+              <p>{handsFreeActive ? "Stop hands-free mode to change voices." : routeToVirtual
+                ? "Start turns on your mic. Pause after each phrase to send the converted voice to your call."
+                : "Start turns on your mic. Pause after each phrase to hear the converted voice."}</p>
+            </div>
+            <button
+              onClick={handleToggleHandsFree}
+              disabled={
+                converting || holding || busy ||
+                ((practiceConflict || !!invalidMic) && !handsFreeActive) ||
+                (!handsFreeSnapshotKnown && !handsFreeActive) ||
+                (!handsFreeActive && isTauriRuntime() && needsModels)
+              }
+              data-stop={handsFreeActive}
+            >
+              {(busy && !testingCable) && <Loader2 size={15} className="animate-spin" />}
+              {preparingLive
+                ? "Preparing Mic & Models..."
+                : handsFreeState === "stopping"
+                ? "Stopping Hands-Free Mode..."
+                : handsFreeState === "starting"
+                ? "Starting Hands-Free Mode..."
+                : handsFreeUnconfirmed
+                ? "Retry Stop (Confirm Cable Silent)"
+                : handsFreeRunning
+                ? handsFreeSnapshot.route_to_virtual
+                  ? "Stop Hands-Free Live Call Mode"
+                  : "Stop Hands-Free Practice Mode"
+                : destination === "practice"
+                ? "Start Hands-Free Practice"
+                : "Start Hands-Free Live Call"}
+            </button>
+          </div>
+        )}
+      </section>
 
       {handsFreeUnconfirmed && (
         <div className="flex items-center gap-2 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-2.5 text-xs text-rose-100">
@@ -659,12 +739,33 @@ export const LivePhraseView: React.FC<Props> = ({
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left: Push-to-Speak Console + Exclusive Routing + Measured Telemetry */}
         <div className="space-y-4 rounded-2xl border border-slate-800/90 surface p-5 lg:col-span-5">
+          {engineRunning && (
+            <div className="text-xs text-slate-300">
+              <div className="mb-1 flex items-center gap-2 font-semibold text-cyan-200"><Mic size={15}/> Microphone on</div>
+              {mic?.name || "Current microphone"}
+            </div>
+          )}
+          {!engineRunning && (
+            <label className="block text-xs text-slate-300">
+              Microphone
+              <select className="mt-2 w-full rounded-xl border border-slate-700 bg-inset p-2"
+                value={selectedInputId} disabled={busy} onChange={e => onSelectInput(e.target.value)}>
+                <option value="">System default microphone</option>
+                {invalidMic && selectedInputId && <option disabled value={selectedInputId}>Choose a physical microphone</option>}
+                {devices.inputs.filter(input => !input.is_virtual_cable).map(input =>
+                  <option key={input.id} value={input.id}>{input.name}</option>
+                )}
+              </select>
+            </label>
+          )}
+          {!showSetup && !handsFreeActive && (
           <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-800 bg-inset p-6 text-center">
-            {!engineRunning && isTauriRuntime() && modelStatus?.all_phase3_ready && (
+            <h3 className="mb-3 text-sm font-semibold">Push to talk</h3>
+            {!canHold && !practiceConflict && !invalidMic && isTauriRuntime() && (
               <button
                 onClick={() => void handlePrepareEngineAndRoute(destination).catch((e) => setErrorMsg(String(e)))}
-                disabled={preparingLive || warming || switchingMode || testingCable}
-                className="mb-4 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+                disabled={busy}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-cyan-100 hover:border-cyan-400 disabled:opacity-50"
               >
                 {preparingLive || warming ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -673,16 +774,17 @@ export const LivePhraseView: React.FC<Props> = ({
                 )}
                 {preparingLive || warming
                   ? "Starting Mic & Loading Models..."
-                  : "1-Click Start Mic & Warm Up Live Engine"}
+                  : "Enable hold to speak"}
               </button>
             )}
 
+            {(canHold || practiceConflict || holding || converting) && <>
             <button
               onPointerDown={handlePointerDown}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerCancel}
               disabled={
-                converting || testingCable || preparingLive || switchingMode || practiceConflict ||
+                converting || busy || !canHold || !!invalidMic || practiceConflict ||
                 handsFreeActive ||
                 (isTauriRuntime() && !modelStatus?.all_phase3_ready)
               }
@@ -726,117 +828,21 @@ export const LivePhraseView: React.FC<Props> = ({
             ) : (
               <p className="mt-3 text-[11px] text-slate-400">
                 Hold for up to {MAX_PHRASE_SECS} seconds. Release to convert.
-                Hands-free mode converts when you pause.
               </p>
             )}
 
-            <button
-              onClick={handleToggleHandsFree}
-              disabled={
-                converting || holding || testingCable ||
-                (practiceConflict && !handsFreeActive) ||
-                switchingMode ||
-                preparingLive ||
-                handsFreeTransitioning ||
-                (!handsFreeSnapshotKnown && !handsFreeUnconfirmed) ||
-                (!handsFreeUnconfirmed && isTauriRuntime() && !modelStatus?.all_phase3_ready)
-              }
-              className={`mt-4 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                handsFreeUnconfirmed
-                  ? "border border-rose-400/70 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30"
-                  : handsFreeRunning
-                  ? "border border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
-                  : handsFreeTransitioning || preparingLive
-                  ? "border border-amber-400/50 bg-amber-500/15 text-amber-200"
-                  : "border border-cyan-500/35 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20"
-              }`}
-            >
-              {handsFreeTransitioning || preparingLive ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Radio
-                  className={`h-3.5 w-3.5 ${
-                    handsFreeRunning ? "animate-pulse text-emerald-400" : ""
-                  }`}
-                />
-              )}
-              {preparingLive
-                ? "Preparing Mic & Models..."
-                : handsFreeState === "stopping"
-                ? "Stopping Hands-Free Mode..."
-                : handsFreeState === "starting"
-                ? "Starting Hands-Free Mode..."
-                : handsFreeUnconfirmed
-                ? "Retry Stop (Confirm Cable Silent)"
-                : handsFreeRunning
-                ? handsFreeSnapshot.route_to_virtual
-                  ? "Stop Hands-Free Live Call Mode"
-                  : "Stop Hands-Free Practice Mode"
-                : destination === "practice"
-                ? "Start Hands-Free Practice"
-                : "Start Hands-Free Live Call"}
-            </button>
+            </>}
           </div>
-
-          {/* Unified Destination Selector: Practice (Speakers) vs Live Call (Virtual Mic) */}
+          )}
+          {((routeToVirtual && !needsCable) || handsFreeActive || telemetry.output_mode !== "muted") && (
           <div className="rounded-xl border border-slate-800 bg-inset p-3 text-xs">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="font-semibold text-slate-200">Output destination</span>
-              <span
-                className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-                  switchingMode
-                    ? "bg-amber-500/15 text-amber-200"
-                    : telemetry.converted_playback_active ||
-                        (destination === "live_call" && telemetry.output_mode === "converted")
-                      ? "bg-emerald-500/15 text-emerald-300"
-                      : telemetry.output_mode === "enhanced"
-                        ? "bg-amber-500/15 text-amber-300"
-                        : "bg-slate-800 text-slate-300"
-                }`}
-              >
-                {routeStatusLabel}
-              </span>
+            <div className="flex items-center justify-between gap-2">
+              <strong>Audio output</strong>
+              <span className="font-mono text-[11px] text-cyan-200">{routeStatusLabel}</span>
             </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                onClick={() => void handleSelectDestination("practice")}
-                disabled={switchingMode || handsFreeTransitioning || testingCable || preparingLive}
-                className={`flex cursor-pointer flex-col items-start rounded-xl border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                  destination === "practice"
-                    ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-100"
-                    : "border-slate-800 surface text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                }`}
-              >
-                <span className="flex items-center gap-1.5 font-semibold">
-                  <Volume2 className="h-3.5 w-3.5 text-cyan-400" />
-                  Practice (Speakers)
-                </span>
-                <span className="mt-0.5 text-[10px] opacity-80">
-                  {telemetry.output_mode === "muted" ? "Cable muted" : "Select to mute cable"}
-                </span>
-              </button>
-
-              <button
-                onClick={() => void handleSelectDestination("live_call")}
-                disabled={switchingMode || handsFreeTransitioning || testingCable || preparingLive}
-                className={`flex cursor-pointer flex-col items-start rounded-xl border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                  destination === "live_call"
-                    ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-100"
-                    : "border-slate-800 surface text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                }`}
-              >
-                <span className="flex items-center gap-1.5 font-semibold">
-                  <Radio className="h-3.5 w-3.5 text-emerald-400" />
-                  Live Call (Virtual Mic)
-                </span>
-                <span className="mt-0.5 text-[10px] opacity-80">Routes to VB-Cable</span>
-              </button>
-            </div>
-
             {handsFreeActive && (
               <div className="mt-2 rounded-lg border border-slate-800 surface px-2.5 py-1.5 text-[11px] text-slate-300">
-                Active Hands-Free worker:{" "}
+                Playing through{" "}
                 <strong className="text-slate-100">
                   {handsFreeSnapshot.route_to_virtual ? "Live Call (Virtual Mic)" : "Practice (Speakers)"}
                 </strong>
@@ -847,38 +853,8 @@ export const LivePhraseView: React.FC<Props> = ({
               </div>
             )}
 
-            <div className="mt-2 text-[10px] text-slate-400">
-              Virtual endpoint: <span className="font-mono text-slate-300">{activeCableName}</span>
-              {" • "}Muting the cable won’t mute your laptop mic if Discord is using it.
-            </div>
-
-            {!hasExplicitVirtualCable && (
-              <div className="mt-2.5 rounded-xl border border-cyan-500/35 bg-cyan-500/10 p-3 text-[11px] text-cyan-100">
-                <div className="font-semibold text-cyan-200">
-                  Virtual Mic Setup Required for Discord / Zoom Calls
-                </div>
-                <ol className="mt-1.5 list-decimal space-y-0.5 pl-4 text-slate-200/90">
-                  <li>Click Download VB-Cable (free official installer from vb-audio.com).</li>
-                  <li>Install VB-Cable (restart Windows if prompted), then click Re-check Devices.</li>
-                  <li>In Discord / Zoom, set Input Device to <strong>CABLE Output</strong>.</li>
-                </ol>
-                <div className="mt-2.5 flex flex-wrap gap-2">
-                  <button
-                    onClick={() => void onOpenVbCableDownload()}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-cyan-400"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    Download VB-Cable (Free)
-                  </button>
-                  <button
-                    onClick={() => void onRefreshDevices()}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Re-check Devices
-                  </button>
-                </div>
-              </div>
+            {routeToVirtual && activeCable && (
+              <p className="mt-2 text-slate-400">Virtual cable · {activeCable.name}</p>
             )}
 
             {destination === "live_call" && hasExplicitVirtualCable && (
@@ -886,7 +862,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-[11px] font-semibold text-slate-200">
-                      Local Virtual Mic Cable Check
+                      Optional microphone test
                     </div>
                     <div className="text-[10px] text-slate-400">
                       Close active calls first — sends a 0.55s tone into CABLE Input &amp; checks CABLE Output.
@@ -894,7 +870,7 @@ export const LivePhraseView: React.FC<Props> = ({
                   </div>
                   <button
                     onClick={() => void handleTestVirtualCable()}
-                    disabled={testingCable || handsFreeActive || !handsFreeSnapshotKnown || holding || converting ||
+                    disabled={busy || handsFreeActive || !handsFreeSnapshotKnown || holding || converting ||
                       preparingLive || switchingMode || telemetry.converted_playback_active || !isTauriRuntime()}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-40"
                   >
@@ -924,12 +900,12 @@ export const LivePhraseView: React.FC<Props> = ({
               <label className="mt-2.5 flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 surface px-3 py-2 text-[11px]">
                 <span className="flex items-center gap-2 text-slate-200">
                   <Volume2 className="h-3.5 w-3.5 text-cyan-400" />
-                  Monitor Converted Voice on Headphones
+                  Also listen on headphones
                 </span>
                 <input
                   type="checkbox"
                   checked={monitorOnHeadphones}
-                  disabled={handsFreeActive || testingCable || preparingLive}
+                  disabled={handsFreeActive || busy}
                   onChange={(e) => setMonitorOnHeadphones(e.target.checked)}
                   className="h-4 w-4 accent-cyan-500 disabled:opacity-50"
                 />
@@ -942,60 +918,31 @@ export const LivePhraseView: React.FC<Props> = ({
               </p>
             )}
 
-            {practiceConflict && (
-              <p role="alert" className="mt-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-xs text-amber-200">
-                {telemetry.output_mode === "enhanced"
-                  ? "Your microphone is still broadcasting. "
-                  : "The virtual cable is still active. "}
-                Select Practice (Speakers) to mute it before speaking.
-              </p>
-            )}
-
-            {virtualModeConflict && (
-              <div className="mt-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
-                <p className="leading-relaxed">
-                  {telemetry.output_mode === "enhanced"
-                    ? "Broadcast Enhanced Mic currently owns the Virtual Cable. Switch to Converted Accent so the caller never hears both voices."
-                    : "Virtual Cable is not yet confirmed in Converted Accent mode."}
-                </p>
-                <button
-                  onClick={handleSwitchVirtualToConverted}
-                  disabled={switchingMode || testingCable || preparingLive || !engineRunning || !hasExplicitVirtualCable}
-                  className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <ArrowRightLeft className="h-3.5 w-3.5" />
-                  {switchingMode
-                    ? "Switching Virtual Cable..."
-                    : !engineRunning
-                      ? "Start Live Mic Engine First"
-                      : !hasExplicitVirtualCable
-                        ? "Install & Select VB-Cable in Broadcast Mic"
-                        : "Confirm Switch Cable to Converted Accent"}
-                </button>
-              </div>
-            )}
-
             <div className="mt-2.5 flex gap-2">
               <button
                 onClick={handleMuteVirtual}
-                disabled={switchingMode || testingCable || !engineRunning || telemetry.output_mode === "muted"}
+                disabled={busy || !engineRunning || telemetry.output_mode === "muted"}
                 className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <VolumeX className="h-3.5 w-3.5" />
-                Mute &amp; Flush Cable
+                Mute cable
               </button>
               <button
                 onClick={() => void onCancelPlayback()}
                 disabled={!engineRunning || !telemetry.converted_playback_active}
                 className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Cancel Playing
+                Stop playback
               </button>
             </div>
           </div>
 
-          {/* Real Measured Conversion timing Telemetry */}
-          <div className="rounded-xl border border-slate-800 bg-inset p-3">
+          )}
+          {engineWarm && (
+            <button className="text-xs text-slate-400 hover:text-cyan-200" onClick={handleUnload}
+              disabled={busy || handsFreeActive || holding || converting}>Unload voice models from memory</button>
+          )}
+          {latest && <div className="rounded-xl border border-slate-800 bg-inset p-3">
             <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
               <span className="flex items-center gap-1 font-semibold text-slate-200">
                 <Clock className="h-3.5 w-3.5 text-cyan-400" /> Conversion timing
@@ -1020,7 +967,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 </div>
               </div>
             </div>
-          </div>
+          </div>}
         </div>
 
         {/* Right: Audited Commercial-Safe Voice Selector + Live History */}
@@ -1033,6 +980,7 @@ export const LivePhraseView: React.FC<Props> = ({
               </div>
               <div className="flex rounded-xl border border-slate-800 bg-inset p-1 text-xs">
                 <button
+                  disabled={busy || handsFreeActive || holding || converting}
                   onClick={() => {
                     setAccentFilter("en-GB");
                     setSelectedVoice("stuart_bell");
@@ -1046,6 +994,7 @@ export const LivePhraseView: React.FC<Props> = ({
                   British
                 </button>
                 <button
+                  disabled={busy || handsFreeActive || holding || converting}
                   onClick={() => {
                     setAccentFilter("en-US");
                     setSelectedVoice("bill_boerst");
@@ -1067,6 +1016,7 @@ export const LivePhraseView: React.FC<Props> = ({
                 return (
                   <button
                     key={v.id}
+                    disabled={busy || handsFreeActive || holding || converting}
                     onClick={() => setSelectedVoice(v.id)}
                     className={`cursor-pointer rounded-xl border p-3 text-left transition ${
                       active
@@ -1157,7 +1107,7 @@ export const LivePhraseView: React.FC<Props> = ({
             </div>
             {history.length === 0 ? (
               <div className="rounded-xl border border-slate-800 bg-inset p-4 text-center text-xs text-slate-500">
-                Hold the microphone button to convert your first live British/American phrase.
+                Your converted phrases will appear here.
               </div>
             ) : (
               <div className="space-y-2">

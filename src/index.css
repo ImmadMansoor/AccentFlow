@@ -271,3 +271,33 @@ button:nth-child(4) .voice-name::before { filter:hue-rotate(228deg); }
 @media (prefers-reduced-motion:reduce) {
   *,*::after,*::before { animation:none!important; transition:none!important; }
 }
+
+/* Live setup keeps the current destination and next action in view. */
+.scene-accent .hero-actions button[aria-pressed] {
+  color: var(--ivory); background:#091715cf; border-color:#ffffff45;
+}
+.scene-accent .hero-actions button[aria-pressed=true] {
+  color:var(--ink); background:var(--mint); border-color:transparent;
+}
+.scene-accent .hero-actions button[aria-pressed] svg { color:inherit; }
+.setup { padding:0 20px; }
+.setup > div { display:flex; align-items:center; gap:14px; padding:17px 0; }
+.setup > div + div { border-top:1px solid var(--line); }
+.setup > div > svg { color:var(--mint); width:20px; flex:none; }
+.setup > div[role=alert] > svg { color:var(--apricot); }
+.setup > div > div { flex:1; }
+.setup h3 { font:650 16px/1.4 var(--display); letter-spacing:-.02em; }
+.setup p { font-size:13px; color:#b6c9c2; margin-top:3px; }
+.setup strong { color:var(--mint); }
+.setup button {
+  display:flex; align-items:center; justify-content:center; gap:8px;
+  background:var(--mint); color:var(--ink); border-radius:99px;
+  padding:11px 18px; font-size:13px; font-weight:650;
+}
+.setup button[data-stop=true] { background:#ffa282; }
+.setup button:disabled { opacity:.6; }
+.setup button:enabled:hover { filter:brightness(1.09); }
+@media (max-width:860px) {
+  .setup > div { flex-wrap:wrap; }
+  .setup button { width:100%; }
+}

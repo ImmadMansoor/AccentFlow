@@ -78,7 +78,7 @@ const EMPTY_HANDSFREE_SNAPSHOT: HandsFreeSessionSnapshot = {
 export const App: React.FC = () => {
   const downloads = useModelDownloads();
   const workspace = useRef<HTMLElement>(null);
-  const [tab, setTab] = useState<ActiveTab>("live_mic");
+  const [tab, setTab] = useState<ActiveTab>("live_phrase");
   const [daemonConnected, setDaemonConnected] = useState(false);
   const [daemonPid, setDaemonPid] = useState<number | null>(null);
   const [devices, setDevices] = useState<DeviceList>({ inputs: [], outputs: [] });
@@ -94,36 +94,49 @@ export const App: React.FC = () => {
   const [handsFreeSnapshotKnown, setHandsFreeSnapshotKnown] = useState<boolean>(!isTauriRuntime());
   const [sidebarStoppingHf, setSidebarStoppingHf] = useState<boolean>(false);
 
+  const deviceScan = useRef(0);
+  const refreshDevices = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const scan = ++deviceScan.current;
+    const devs = await daemonApi.listDevices();
+    if (scan !== deviceScan.current) return;
+    setDevices(devs);
+    // Auto-select stereo virtual cable output (e.g. CABLE Input over CABLE In 16ch) when unset or disconnected
+    setSelectedOutputId((prev) => {
+      if (prev && devs.outputs.some(o => o.id === prev && o.is_virtual_cable)) return prev;
+      const stereoVb = devs.outputs.find(
+        (o) => o.is_virtual_cable && o.channels === 2 && o.name.toLowerCase() === "cable input (vb-audio virtual cable)"
+      ) ?? devs.outputs.find((o) => o.is_virtual_cable && o.channels === 2);
+      const anyVb = stereoVb ?? devs.outputs.find((o) => o.is_virtual_cable);
+      return anyVb ? anyVb.id : "";
+    });
+  }, []);
+
+  useEffect(() => {
+    const rescan = () => void refreshDevices().catch(() => {});
+    window.addEventListener("focus", rescan);
+    return () => window.removeEventListener("focus", rescan);
+  }, [refreshDevices]);
+
   const refreshDevicesAndDiagnostics = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
       const [pid] = await daemonApi.ping();
       setDaemonConnected(true);
       setDaemonPid(pid);
-      const [devs, diag, cfg, tel] = await Promise.all([
-        daemonApi.listDevices(),
+      const [, diag, cfg, tel] = await Promise.all([
+        refreshDevices(),
         daemonApi.getDiagnostics(),
         daemonApi.getDspConfig(),
         daemonApi.getTelemetry(),
       ]);
-      setDevices(devs);
       setDiagnostics(diag);
       setDspConfig(cfg);
       setTelemetry(tel);
-
-      // Auto-select stereo virtual cable output (e.g. CABLE Input over CABLE In 16ch) ONLY when unset
-      setSelectedOutputId((prev) => {
-        if (prev) return prev;
-        const stereoVb = devs.outputs.find(
-          (o) => o.channels === 2 && o.name.toLowerCase() === "cable input (vb-audio virtual cable)"
-        ) ?? devs.outputs.find((o) => o.is_virtual_cable && o.channels === 2);
-        const anyVb = stereoVb ?? devs.outputs.find((o) => o.is_virtual_cable);
-        return anyVb ? anyVb.id : "";
-      });
     } catch {
       setDaemonConnected(false);
     }
-  }, []);
+  }, [refreshDevices]);
 
   useEffect(() => {
     refreshDevicesAndDiagnostics();
@@ -322,7 +335,7 @@ export const App: React.FC = () => {
     try {
       await daemonApi.openVbCableDownload();
     } catch (err) {
-      setTelemetry((prev) => ({ ...prev, last_error: String(err) }));
+      window.alert("Open https://vb-audio.com/Cable/ in your browser to download VB-CABLE.");
     }
   };
 
@@ -346,8 +359,8 @@ export const App: React.FC = () => {
         <nav aria-label="Workspace">
           <p className="rail-label">Workspace</p>
           {([
-            ["live_mic", Mic, "Broadcast Mic"],
             ["live_phrase", Radio, "Live Phrase Accent"],
+            ["live_mic", Mic, "Broadcast Mic"],
             ["studio", Film, "Studio Dubbing"],
           ] as const).map(([id, Icon, name]) => (
             <button key={id} className="rail-link"
@@ -477,7 +490,9 @@ export const App: React.FC = () => {
               handsFreeSnapshotKnown={handsFreeSnapshotKnown}
               onRefreshHandsFreeSnapshot={refreshHandsFreeSnapshot}
               onEnsureEngineStartedMuted={handleEnsureEngineStartedMuted}
-              onRefreshDevices={refreshDevicesAndDiagnostics}
+              selectedInputId={selectedInputId}
+              onSelectInput={setSelectedInputId}
+              onRefreshDevices={refreshDevices}
               onOpenVbCableDownload={handleOpenVbCableDownload}
               onSetOutputMode={handleSetOutputMode}
               onCancelPlayback={handleCancelConvertedPlayback}

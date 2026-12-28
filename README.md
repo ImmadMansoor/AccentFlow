@@ -11,6 +11,16 @@ Convert Indian / regional English into crisp, commercial-safe **British (`en-GB`
 
 ---
 
+## Try a voice or join a call
+
+Open **Live Phrase Accent** and download the voice models once if prompted. The default microphone and a British voice are preselected.
+
+- **Practice** — Click **Start Hands-Free Practice**. Speak and pause to hear the result locally. Practice needs no virtual cable.
+- **Live Call** — Choose **Live Call (Virtual Mic)**. If the cable is missing, use **Download VB-CABLE** to open [VB-Audio](https://vb-audio.com/Cable/). Extract the Windows ZIP, run Setup as administrator and restart Windows. Reopen AccentFlow and choose Live Call.
+- In Discord, choose **Settings → Voice & Video → Input Device → CABLE Output**. In Zoom, choose **Audio → Microphone → CABLE Output**. Keep your physical microphone selected in AccentFlow. Click **Start Hands-Free Live Call** and pause between phrases.
+
+AccentFlow starts capture, loads the voice and sets up the cable automatically when you start a session. Leave Broadcast Mic routing off for accent conversion. If Discord uses your laptop mic directly, it can still transmit your original voice even when the cable is muted.
+
 ## Performance & Timing Boundaries (Windows x86-64 Laptop CPU, `0 MiB` GPU VRAM)
 
 | Mode | Reported Metric & Exact Measurement Boundary | RAM / VRAM (`MiB` = 1,048,576 B) |
