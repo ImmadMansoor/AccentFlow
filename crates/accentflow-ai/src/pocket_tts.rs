@@ -7,7 +7,8 @@ use ndarray::{Array2, Array3, ArrayD, IxDyn};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::{DynValue, Tensor};
-use rand::Rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use safetensors::{Dtype, SafeTensors};
 use sentencepiece_rust::SentencePieceProcessor;
 use serde::Deserialize;
@@ -186,6 +187,17 @@ pub struct PocketTtsEngine {
 
 impl PocketTtsEngine {
     pub fn load(env: &Environment, models_dir: &Path) -> Result<Self, PocketTtsError> {
+        Self::load_with_overrides(env, models_dir, None, None)
+    }
+
+    /// Loads Pocket TTS with optional file-path overrides for `flow_lm_flow` and `mimi_decoder`
+    /// so offline precision benchmarks can test scratch FP32 graphs without modifying installed models.
+    pub fn load_with_overrides(
+        env: &Environment,
+        models_dir: &Path,
+        flow_lm_flow_path: Option<&Path>,
+        mimi_decoder_path: Option<&Path>,
+    ) -> Result<Self, PocketTtsError> {
         let bundle_dir = crate::models::pocket_tts_dir(models_dir);
         let meta_str = fs::read_to_string(bundle_dir.join("bundle.json"))?;
         let meta: BundleMetadata = serde_json::from_str(&meta_str)?;
@@ -198,21 +210,23 @@ impl PocketTtsEngine {
             .map(|n| n.get().clamp(1, 4))
             .unwrap_or(4);
 
-        let build_sess = |file: &str| -> Result<Session, PocketTtsError> {
+        let build_sess_path = |path: &Path| -> Result<Session, PocketTtsError> {
             Session::builder(env)
                 .map_err(|e| PocketTtsError::Ort(e.to_string()))?
                 .with_intra_threads(threads)
                 .map_err(|e| PocketTtsError::Ort(e.to_string()))?
                 .with_inter_threads(1)
                 .map_err(|e| PocketTtsError::Ort(e.to_string()))?
-                .commit_from_file(bundle_dir.join(file))
+                .commit_from_file(path)
                 .map_err(|e| PocketTtsError::Ort(e.to_string()))
         };
 
-        let text_conditioner = build_sess("text_conditioner.onnx")?;
-        let flow_lm_main = build_sess("flow_lm_main_int8.onnx")?;
-        let flow_lm_flow = build_sess("flow_lm_flow_int8.onnx")?;
-        let mimi_decoder = build_sess("mimi_decoder_int8.onnx")?;
+        let text_conditioner = build_sess_path(&bundle_dir.join("text_conditioner.onnx"))?;
+        let flow_lm_main = build_sess_path(&bundle_dir.join("flow_lm_main_int8.onnx"))?;
+        let flow_default = bundle_dir.join("flow_lm_flow_int8.onnx");
+        let mimi_default = bundle_dir.join("mimi_decoder_int8.onnx");
+        let flow_lm_flow = build_sess_path(flow_lm_flow_path.unwrap_or(&flow_default))?;
+        let mimi_decoder = build_sess_path(mimi_decoder_path.unwrap_or(&mimi_default))?;
 
         Ok(Self {
             meta,
@@ -280,9 +294,55 @@ impl PocketTtsEngine {
             if chunk.trim().is_empty() {
                 continue;
             }
-            self.synthesize_chunk_streaming(&base_voice_state, &chunk, batch_n, &mut on_pcm_chunk)?;
+            self.synthesize_chunk_streaming(
+                &base_voice_state,
+                &chunk,
+                batch_n,
+                None,
+                &mut on_pcm_chunk,
+            )?;
         }
 
+        Ok(normalized)
+    }
+
+    /// Deterministic seeded variant of `synthesize_streaming` strictly for offline A/B benchmarking.
+    /// Production callers must continue using `synthesize_streaming`.
+    pub fn synthesize_streaming_with_seed<F>(
+        &mut self,
+        raw_text: &str,
+        voice_id: &str,
+        glossary: &[(String, String)],
+        mimi_batch_frames: usize,
+        seed: u64,
+        mut on_pcm_chunk: F,
+    ) -> Result<String, PocketTtsError>
+    where
+        F: FnMut(&[f32]),
+    {
+        if lookup_audited_voice(voice_id).is_none() {
+            return Err(PocketTtsError::VoiceNotAllowed(voice_id.to_string()));
+        }
+        let normalized = normalize_for_tts(raw_text, glossary);
+        if normalized.trim().is_empty() {
+            return Ok(normalized);
+        }
+        let base_voice_state = self.load_voice_state(voice_id)?;
+        let chunks = self.split_into_chunks(&normalized)?;
+        let batch_n = mimi_batch_frames.clamp(1, 24);
+        let mut seeded_rng = StdRng::seed_from_u64(seed);
+        for chunk in chunks {
+            if chunk.trim().is_empty() {
+                continue;
+            }
+            self.synthesize_chunk_streaming(
+                &base_voice_state,
+                &chunk,
+                batch_n,
+                Some(&mut seeded_rng),
+                &mut on_pcm_chunk,
+            )?;
+        }
         Ok(normalized)
     }
 
@@ -308,12 +368,51 @@ impl PocketTtsEngine {
             if chunk.trim().is_empty() {
                 continue;
             }
-            self.run_flow_lm_for_chunk(&base_voice_state, &chunk, |lat| {
+            self.run_flow_lm_for_chunk(&base_voice_state, &chunk, None, |lat| {
                 all_latents.push(lat);
                 Ok(())
             })?;
         }
         Ok((all_latents, normalized))
+    }
+
+    /// Deterministic seeded variant of `generate_chunk_latents` strictly for offline A/B benchmarking.
+    /// Returns per-chunk latent sequences so callers preserve exact chunk-level Mimi state resets.
+    pub fn generate_latents_chunked_with_seed(
+        &mut self,
+        raw_text: &str,
+        voice_id: &str,
+        glossary: &[(String, String)],
+        seed: u64,
+    ) -> Result<(Vec<Vec<Vec<f32>>>, String), PocketTtsError> {
+        if lookup_audited_voice(voice_id).is_none() {
+            return Err(PocketTtsError::VoiceNotAllowed(voice_id.to_string()));
+        }
+        let normalized = normalize_for_tts(raw_text, glossary);
+        if normalized.trim().is_empty() {
+            return Ok((Vec::new(), normalized));
+        }
+        let base_voice_state = self.load_voice_state(voice_id)?;
+        let chunks = self.split_into_chunks(&normalized)?;
+        let mut seeded_rng = StdRng::seed_from_u64(seed);
+        let mut all_chunks = Vec::new();
+        for chunk in chunks {
+            if chunk.trim().is_empty() {
+                continue;
+            }
+            let mut chunk_latents = Vec::new();
+            self.run_flow_lm_for_chunk(
+                &base_voice_state,
+                &chunk,
+                Some(&mut seeded_rng),
+                |lat| {
+                    chunk_latents.push(lat);
+                    Ok(())
+                },
+            )?;
+            all_chunks.push(chunk_latents);
+        }
+        Ok((all_chunks, normalized))
     }
 
     /// Decodes a pre-generated latent sequence through stateful Mimi in batches of `mimi_batch_frames`,
@@ -572,6 +671,7 @@ impl PocketTtsEngine {
         initial_voice_state: &HashMap<String, StateTensor>,
         chunk_text: &str,
         mimi_batch_frames: usize,
+        mut seeded_rng: Option<&mut StdRng>,
         on_pcm_chunk: &mut F,
     ) -> Result<(), PocketTtsError>
     where
@@ -665,7 +765,11 @@ impl PocketTtsEngine {
         let frame_limit = ((max_gen_sec * self.meta.frame_rate).ceil() as usize).clamp(16, 400);
         let dt = 1.0_f32 / (self.lsd_steps as f32);
         let std_dev = self.temperature.max(0.0).sqrt();
-        let mut rng = rand::rng();
+        let mut thread_rng = if seeded_rng.is_none() {
+            Some(rand::rng())
+        } else {
+            None
+        };
 
         let mut curr_latent = vec![f32::NAN; latent_dim];
         let mut eos_step: Option<usize> = None;
@@ -725,8 +829,13 @@ impl PocketTtsEngine {
             if std_dev > 0.0 {
                 let mut i = 0;
                 while i < latent_dim {
-                    let u1: f32 = rng.random::<f32>().clamp(1e-7, 1.0 - 1e-7);
-                    let u2: f32 = rng.random::<f32>();
+                    let (u1_raw, u2): (f32, f32) = if let Some(sr) = seeded_rng.as_deref_mut() {
+                        (sr.random::<f32>(), sr.random::<f32>())
+                    } else {
+                        let tr = thread_rng.as_mut().unwrap();
+                        (tr.random::<f32>(), tr.random::<f32>())
+                    };
+                    let u1 = u1_raw.clamp(1e-7, 1.0 - 1e-7);
                     let r = (-2.0 * u1.ln()).sqrt() * std_dev;
                     let theta = 2.0 * PI * u2;
                     x[i] = r * theta.cos();
@@ -802,6 +911,7 @@ impl PocketTtsEngine {
         &mut self,
         initial_voice_state: &HashMap<String, StateTensor>,
         chunk_text: &str,
+        mut seeded_rng: Option<&mut StdRng>,
         mut on_latent: F,
     ) -> Result<(), PocketTtsError>
     where
@@ -889,7 +999,11 @@ impl PocketTtsEngine {
         let frame_limit = ((max_gen_sec * self.meta.frame_rate).ceil() as usize).clamp(16, 400);
         let dt = 1.0_f32 / (self.lsd_steps as f32);
         let std_dev = self.temperature.max(0.0).sqrt();
-        let mut rng = rand::rng();
+        let mut thread_rng = if seeded_rng.is_none() {
+            Some(rand::rng())
+        } else {
+            None
+        };
 
         let mut curr_latent = vec![f32::NAN; latent_dim];
         let mut eos_step: Option<usize> = None;
@@ -949,8 +1063,13 @@ impl PocketTtsEngine {
             if std_dev > 0.0 {
                 let mut i = 0;
                 while i < latent_dim {
-                    let u1: f32 = rng.random::<f32>().clamp(1e-7, 1.0 - 1e-7);
-                    let u2: f32 = rng.random::<f32>();
+                    let (u1_raw, u2): (f32, f32) = if let Some(sr) = seeded_rng.as_deref_mut() {
+                        (sr.random::<f32>(), sr.random::<f32>())
+                    } else {
+                        let tr = thread_rng.as_mut().unwrap();
+                        (tr.random::<f32>(), tr.random::<f32>())
+                    };
+                    let u1 = u1_raw.clamp(1e-7, 1.0 - 1e-7);
                     let r = (-2.0 * u1.ln()).sqrt() * std_dev;
                     let theta = 2.0 * PI * u2;
                     x[i] = r * theta.cos();
