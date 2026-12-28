@@ -45,48 +45,6 @@ fn acquire_single_instance_mutex(name: PCWSTR) -> Result<Option<SingleInstanceGu
     }
 }
 
-fn build_tray_rgba_icon() -> Icon {
-    // 32x32 crisp cyan-on-navy waveform badge (zero external asset needed)
-    let w = 32usize;
-    let h = 32usize;
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let idx = (y * w + x) * 4;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= 14.5 {
-                // Dark studio navy background
-                rgba[idx] = 15;
-                rgba[idx + 1] = 23;
-                rgba[idx + 2] = 42;
-                rgba[idx + 3] = 255;
-
-                // Cyan ring border
-                if dist >= 12.2 {
-                    rgba[idx] = 34;
-                    rgba[idx + 1] = 211;
-                    rgba[idx + 2] = 238;
-                    rgba[idx + 3] = 255;
-                }
-
-                // Three vertical audio bars inside the badge
-                let in_bar = (x >= 9 && x <= 11 && y >= 12 && y <= 20)
-                    || (x >= 15 && x <= 17 && y >= 7 && y <= 25)
-                    || (x >= 21 && x <= 23 && y >= 11 && y <= 21);
-                if in_bar {
-                    rgba[idx] = 56;
-                    rgba[idx + 1] = 189;
-                    rgba[idx + 2] = 248;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
-    Icon::from_rgba(rgba, w as u32, h as u32).expect("valid 32x32 RGBA tray icon")
-}
-
 fn spawn_studio_ui() {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -455,7 +413,7 @@ fn main() {
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("AccentFlow — Zero-VRAM Audio Daemon")
-        .with_icon(build_tray_rgba_icon())
+        .with_icon(Icon::from_resource(101, Some((32, 32))).expect("embedded AccentFlow icon"))
         .build()
         .ok();
 

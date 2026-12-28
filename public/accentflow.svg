@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="1024" height="1024">
+  <title>AccentFlow</title>
+  <defs>
+    <linearGradient id="pine" x2=".7" y2="1">
+      <stop stop-color="#1d4940"/>
+      <stop offset=".55" stop-color="#0a2421"/>
+      <stop offset="1" stop-color="#051311"/>
+    </linearGradient>
+    <linearGradient id="rise" x1=".15" y1="1" x2=".65" y2="0">
+      <stop stop-color="#39d9a6"/>
+      <stop offset=".57" stop-color="#a0ffd0"/>
+      <stop offset="1" stop-color="#ecffdc"/>
+    </linearGradient>
+    <linearGradient id="fold" x2=".35" y2="1">
+      <stop stop-color="#147763"/>
+      <stop offset=".5" stop-color="#70edb8"/>
+      <stop offset=".73" stop-color="#208e76"/>
+      <stop offset="1" stop-color="#91f7c3"/>
+    </linearGradient>
+    <linearGradient id="voice" x2="1" y2=".25">
+      <stop stop-color="#fff1be"/>
+      <stop offset=".55" stop-color="#ffb074"/>
+      <stop offset="1" stop-color="#ff7b59"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="126" height="126" rx="33" fill="url(#pine)" stroke="#477768" stroke-width="1.7"/>
+  <path fill="url(#fold)" d="M49 34Q55 20 65 22Q75 23 80 37L106 102H96Q85 102 81 91L60 40Z"/>
+  <path fill="url(#rise)" d="M13 102L46 34Q52 21 63 21Q73 21 79 35Q69 29 63 44L41 91Q36 102 24 102Z"/>
+  <path fill="url(#voice)" d="M44 97Q54 66 78 66Q100 66 114 48Q110 81 83 83Q58 84 44 97Z"/>
+</svg>

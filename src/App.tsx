@@ -1,7 +1,6 @@
 import { DownloadStatus, useModelDownloads } from "./useModelDownloads";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AudioLines,
   Film,
   Mic,
   Minimize2,
@@ -353,7 +352,7 @@ export const App: React.FC = () => {
     <div className="workbench">
       <aside className="sidebar">
         <div className="wordmark">
-          <AudioLines strokeWidth={2.7} aria-hidden="true" />
+          <img src="/accentflow.svg" alt="" width="36" height="36" />
           <h1>AccentFlow</h1>
         </div>
         <nav aria-label="Workspace">
