@@ -121,6 +121,7 @@ struct BaselineManifestCase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BaselineManifest {
     latents_sha256: String,
+    producing_profile: String,
     latent_dim: usize,
     cases: Vec<BaselineManifestCase>,
 }
@@ -134,6 +135,7 @@ fn manifest_path_for(latents_path: &Path) -> PathBuf {
 fn build_baseline_manifest(
     saved: &[SavedLatentCase],
     latents_sha256: String,
+    producing_profile: String,
 ) -> Result<BaselineManifest, String> {
     let mut latent_dim: Option<usize> = None;
     let mut cases = Vec::with_capacity(saved.len());
@@ -175,6 +177,7 @@ fn build_baseline_manifest(
     }
     Ok(BaselineManifest {
         latents_sha256,
+        producing_profile,
         latent_dim: latent_dim.ok_or_else(|| "No latent frames in baseline".to_string())?,
         cases,
     })
@@ -197,6 +200,12 @@ fn validate_replay_bundle(
             manifest.latents_sha256
         ));
     }
+    if manifest.producing_profile != "fast" {
+        return Err(format!(
+            "Baseline manifest producing_profile must be 'fast', got '{}'",
+            manifest.producing_profile
+        ));
+    }
 
     let expected_map: HashMap<&str, &Case> = expected_cases.iter().map(|c| (c.id, c)).collect();
     let manifest_map: HashMap<&str, &BaselineManifestCase> =
@@ -204,6 +213,18 @@ fn validate_replay_bundle(
 
     if manifest_map.len() != manifest.cases.len() {
         return Err("Baseline manifest contains duplicate case IDs".into());
+    }
+    if manifest_map.len() != expected_map.len() {
+        return Err(format!(
+            "Baseline manifest ID set mismatch (manifest={}, expected={})",
+            manifest_map.len(),
+            expected_map.len()
+        ));
+    }
+    for id in manifest_map.keys() {
+        if !expected_map.contains_key(id) {
+            return Err(format!("Unknown manifest-only case ID '{id}'"));
+        }
     }
 
     let mut seen = HashSet::new();
@@ -326,6 +347,10 @@ struct ProfileReport {
     parity_max_abs_diff: f32,
     parity_samples_matched: bool,
     isolated_tts_peak_working_set_mib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_baseline_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_baseline_profile: Option<String>,
     cases: Vec<CaseMetrics>,
 }
 
@@ -446,8 +471,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
+    // Restrict baseline latent export to the canonical `fast` profile so arms cannot silently mix baselines.
+    if save_latents && profile != Profile::Fast {
+        return Err("--save-latents is only permitted with --profile fast".into());
+    }
+
     // Validate replay file + frozen baseline manifest BEFORE synthesis (fail fast on missing/corrupt input).
-    let loaded_latents: Option<Vec<SavedLatentCase>> = if !save_latents {
+    let (loaded_latents, mut replay_baseline_sha256, mut replay_baseline_profile): (
+        Option<Vec<SavedLatentCase>>,
+        Option<String>,
+        Option<String>,
+    ) = if !save_latents {
         if let Some(lp) = &latents_path {
             if !lp.exists() {
                 return Err(format!("Supplied --latents-file does not exist: {}", lp.display()).into());
@@ -464,12 +498,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let loaded: Vec<SavedLatentCase> = serde_json::from_str(&fs::read_to_string(lp)?)?;
             let manifest: BaselineManifest = serde_json::from_str(&fs::read_to_string(&mp)?)?;
             validate_replay_bundle(&cases, &loaded, &manifest, &actual_sha)?;
-            Some(loaded)
+            (
+                Some(loaded),
+                Some(actual_sha),
+                Some(manifest.producing_profile),
+            )
         } else {
-            None
+            (None, None, None)
         }
     } else {
-        None
+        (None, None, None)
     };
 
     let models_dir = default_models_dir();
@@ -739,8 +777,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             fs::write(lp, serde_json::to_string(&saved_latents)?)?;
             let (_, actual_sha) = sha256_file(lp)?;
-            let manifest = build_baseline_manifest(&saved_latents, actual_sha)?;
+            let manifest = build_baseline_manifest(
+                &saved_latents,
+                actual_sha.clone(),
+                profile.as_str().to_string(),
+            )?;
             fs::write(&mp, serde_json::to_string_pretty(&manifest)?)?;
+            replay_baseline_sha256 = Some(actual_sha);
+            replay_baseline_profile = Some(manifest.producing_profile);
         }
     }
 
@@ -762,6 +806,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         parity_max_abs_diff,
         parity_samples_matched,
         isolated_tts_peak_working_set_mib: peak_working_set_mib(),
+        replay_baseline_sha256,
+        replay_baseline_profile,
         cases: results,
     };
 
@@ -809,7 +855,7 @@ mod tests {
                 chunks: vec![vec![vec![0.5, 0.6]], vec![vec![0.7, 0.8], vec![0.9, 1.0]]],
             },
         ];
-        let manifest = build_baseline_manifest(&saved, "sha_ok".into()).unwrap();
+        let manifest = build_baseline_manifest(&saved, "sha_ok".into(), "fast".into()).unwrap();
         (cases, saved, manifest)
     }
 
@@ -873,5 +919,25 @@ mod tests {
         assert!(validate_replay_bundle(&cases2, &saved2, &manifest2, "sha_ok")
             .unwrap_err()
             .contains("Non-finite"));
+    }
+
+    #[test]
+    fn rejects_extra_manifest_only_case_id_and_non_fast_baseline_profile() {
+        let (cases, saved, mut manifest) = valid_fixture();
+        manifest.cases.push(BaselineManifestCase {
+            id: "extra_manifest_only".into(),
+            voice: "stuart_bell".into(),
+            text: "Extra.".into(),
+            seed: 99,
+            batch: 4,
+            chunk_frame_counts: vec![1],
+        });
+        let err = validate_replay_bundle(&cases, &saved, &manifest, "sha_ok").unwrap_err();
+        assert!(err.contains("ID set mismatch") || err.contains("manifest-only"), "{err}");
+
+        let (cases2, saved2, mut manifest2) = valid_fixture();
+        manifest2.producing_profile = "mimi_fp32".into();
+        let err2 = validate_replay_bundle(&cases2, &saved2, &manifest2, "sha_ok").unwrap_err();
+        assert!(err2.contains("producing_profile"), "{err2}");
     }
 }
