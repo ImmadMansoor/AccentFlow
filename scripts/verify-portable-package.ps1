@@ -15,7 +15,8 @@
 #    and makes zero port-1420 requests.
 param(
     [string]$ZipPath = "dist-release\AccentFlow-win-x64-portable.zip",
-    [string]$ExpectedCommit = ""
+    [string]$ExpectedCommit = "",
+    [switch]$FilesOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -138,7 +139,7 @@ function Assert-NoDevTrapHits {
 
 # Safety guard: NEVER kill or shut down another user's running audio-daemon!
 $preExistingDaemons = @(Get-Process -Name "audio-daemon" -ErrorAction SilentlyContinue)
-if ($preExistingDaemons.Count -gt 0 -or (Test-PipeInUse)) {
+if (-not $FilesOnly -and ($preExistingDaemons.Count -gt 0 -or (Test-PipeInUse))) {
     throw "An audio-daemon instance is already running or owns \\.\pipe\accentflow-daemon-v1. Stop your active daemon first so this verifier does not interrupt live audio."
 }
 
@@ -207,8 +208,8 @@ try {
     Write-Host "=== 2. Verifying Exact Manifest, Checksums & Provenance ===" -ForegroundColor Cyan
     $expectedPayload = @(
         "BUILD-INFO.txt",
-        "LICENSE-APACHE",
-        "LICENSE-MIT",
+        "LICENSE",
+        "SOURCE.zip",
         "NOTICE",
         "README.md",
         "accentflow.exe",
@@ -257,12 +258,24 @@ try {
     if ($packagedCommit -ne $ExpectedCommit) {
         throw "Provenance mismatch: ZIP BUILD-INFO.txt commit ($packagedCommit) != expected commit ($ExpectedCommit). Rebuild ZIP after committing!"
     }
-    $repoReadmeHash = (Get-FileHash (Join-Path $repoRoot "README.md") -Algorithm SHA256).Hash.ToLowerInvariant()
-    $pkgReadmeHash = (Get-FileHash (Join-Path $cleanDir "README.md") -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($repoReadmeHash -ne $pkgReadmeHash) {
-        throw "Packaged README.md hash ($pkgReadmeHash) does not match checkout README.md ($repoReadmeHash)!"
+    if ($buildInfo -notcontains "Tree:   clean") {
+        throw "Only clean builds include matching release source."
     }
-    Write-Host "Provenance OK: Commit=$packagedCommit, README.md matches checkout byte-for-byte." -ForegroundColor Green
+    foreach ($doc in @("README.md", "NOTICE", "LICENSE")) {
+        $repoHash = (Get-FileHash (Join-Path $repoRoot $doc)).Hash
+        if ((Get-FileHash (Join-Path $cleanDir $doc)).Hash -ne $repoHash) {
+            throw "Packaged $doc does not match the checkout."
+        }
+    }
+    # Recreate the archive locally to catch stale or incomplete source packages.
+    $expectedSource = Join-Path $cleanDir "expected-source.zip"
+    git -C $repoRoot archive --format=zip --output="$expectedSource" $packagedCommit
+    if ($LASTEXITCODE -ne 0) { throw "Cannot archive commit $packagedCommit" }
+    if ((Get-FileHash $expectedSource).Hash -ne (Get-FileHash (Join-Path $cleanDir "SOURCE.zip")).Hash) {
+        throw "SOURCE.zip does not match the local git archive of $packagedCommit."
+    }
+    Write-Host "Verified release documents and source archive for $packagedCommit." -ForegroundColor Green
+    if ($FilesOnly) { return }
 
     Write-Host "=== 3. Verifying Standalone Clean-Folder audio-daemon.exe & Single-Instance Lock ===" -ForegroundColor Cyan
     $daemonExe = [System.IO.Path]::GetFullPath((Join-Path $cleanDir "audio-daemon.exe"))

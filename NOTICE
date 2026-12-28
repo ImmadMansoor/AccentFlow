@@ -1,7 +1,10 @@
 AccentFlow — Third-Party Notices & License Attributions
 =======================================================
 
-Core AccentFlow source code is dual-licensed under MIT OR Apache-2.0.
+Copyright (c) 2026 AccentFlow Contributors
+AccentFlow is licensed under the GNU Affero General Public License version 3 only
+(SPDX-License-Identifier: AGPL-3.0-only). See LICENSE for terms and warranty disclaimer.
+Third-party works retain their own licenses.
 
 Third-Party Rust Crates:
 - nnnoiseless (BSD-3-Clause): Pure-Rust port of Xiph's RNNoise neural denoiser.

@@ -28,6 +28,10 @@ try {
     cargo build --release --locked -p accentflow --bin accentflow --features custom-protocol
     if ($LASTEXITCODE -ne 0) { throw "accentflow release build failed" }
 
+    if (-not $AllowDirty -and (git status --porcelain)) {
+        throw "Source changed during build. Rebuild from a clean checkout."
+    }
+
     $stageDir = Join-Path $repoRoot "$OutDir\AccentFlow-win-x64-portable"
     if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
     New-Item -ItemType Directory -Path $stageDir | Out-Null
@@ -38,7 +42,7 @@ try {
         if (-not (Test-Path $src)) { throw "Missing release binary: $src" }
         Copy-Item $src (Join-Path $stageDir $bin)
     }
-    foreach ($doc in @("README.md", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE")) {
+    foreach ($doc in @("README.md", "NOTICE", "LICENSE")) {
         $src = Join-Path $repoRoot $doc
         if (-not (Test-Path $src)) { throw "Missing required release document: $src" }
         Copy-Item $src (Join-Path $stageDir $doc)
@@ -48,11 +52,23 @@ try {
     $rustcVer = (rustc --version)
     $cargoVer = (cargo --version)
     $gitRev = (git rev-parse HEAD)
+    if ($LASTEXITCODE -ne 0) { throw "Could not identify source revision" }
+    # Export tracked files only. Never add local models, recordings or untracked files.
+    $sourcePath = Join-Path $stageDir "SOURCE.zip"
+    git archive --format=zip --output="$sourcePath" $gitRev
+    if ($LASTEXITCODE -ne 0) { throw "Could not archive source revision $gitRev" }
+    $sourceNote = if ($dirty) {
+        "Local test only. SOURCE.zip excludes uncommitted changes. Do not redistribute this build."
+    } else {
+        "Source: SOURCE.zip (tracked project files and build scripts at $gitRev)"
+    }
     $treeState = if ($dirty) { "dirty" } else { "clean" }
     @(
         "AccentFlow Windows x64 Portable Build"
         "Commit: $gitRev"
         "Tree:   $treeState"
+        "License: AGPL-3.0-only (see LICENSE and NOTICE)"
+        $sourceNote
         "Rustc:  $rustcVer"
         "Cargo:  $cargoVer"
         "Command: cargo build --release --locked -p audio-daemon --bin audio-daemon && cargo build --release --locked -p accentflow --bin accentflow --features custom-protocol"

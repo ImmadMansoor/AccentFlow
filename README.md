@@ -1,13 +1,13 @@
 # <img src="public/accentflow.svg" width="40" height="40" alt="" align="absmiddle"> AccentFlow
 
 [![CI](https://github.com/ImmadMansoor/AccentFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/ImmadMansoor/AccentFlow/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-cyan.svg)](./LICENSE-MIT)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-80e0b7.svg)](./LICENSE)
 
 **100% Free, Local, Open-Source Studio Accent & Dubbing Workbench + Zero-VRAM Broadcast Mic Cleaner.**
 
 Convert Indian / regional English into crisp, commercial-safe **British (`en-GB`)** or **American (`en-US`)** studio narration — **100% offline on Windows x86-64 laptop CPUs (0 MB GPU VRAM)**.
 
-**Zero Python · Zero PyTorch · Zero CUDA · Zero CMake · Zero GPL in Cargo Tree · Zero `CC-BY-NC` · Zero Cloud Credits.**
+**Zero Python · Zero PyTorch · Zero CUDA · Zero CMake · Zero `CC-BY-NC` · Zero Cloud Credits.**
 
 ---
 
@@ -96,9 +96,20 @@ On first run, click **1-Click Download Missing Models** in the Studio tab to fet
 
 ---
 
-## Commercial-Safe Licensing & Safety Guardrails
+## License
 
-- **Core Code:** Dual-licensed under `MIT OR Apache-2.0`.
+Copyright © 2026 AccentFlow Contributors. AccentFlow is free software under the
+[GNU Affero General Public License version 3 only](./LICENSE) (`AGPL-3.0-only`).
+It comes without warranty to the extent permitted by law.
+
+- You can run, study, modify and sell AccentFlow. Private modifications alone do not require publication.
+- If you distribute a modified version or a combined work covered by the license, license the whole covered work under the AGPL. Preserve notices, identify changes and dates, and provide corresponding source to recipients as required by the license.
+- If users interact with your modified version over a network, prominently offer those users free access to its corresponding source under section 13.
+- Independent programs and ordinary audio output do not become AGPL-covered simply because you use AccentFlow. Third-party code, fonts, models and voices retain their respective terms.
+
+Clean Windows portable packages include `SOURCE.zip` with the source and build scripts for the commit in `BUILD-INFO.txt`. Earlier versions released under MIT or Apache-2.0 remain available under their original terms. The full license governs.
+
+## Voice licenses and safety
 - **Exhaustive Voice Allowlist Gate:** Every voice in `AUDITED_VOICE_ALLOWLIST` is verified in Rust unit tests & CI for permitted licenses (`CC0` / `CC-BY-4.0`), non-empty provenance, uniqueness, and exact frontend parity (`cosette` and `jean` remain explicitly banned).
 - **Anti-Impersonation by Design:** Zero-shot arbitrary-person voice cloning (`mimi_encoder`) is physically absent; optional MIT **Meta AudioSeal** watermarking provides transparent provenance.
 - See [NOTICE](./NOTICE) for full third-party attributions.

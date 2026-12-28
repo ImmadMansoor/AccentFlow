@@ -676,7 +676,7 @@ where
 {
     let _lock = lock_download(models_dir)?;
     let client = reqwest::Client::builder()
-        .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
+        .user_agent("AccentFlow/0.1 (AGPL-3.0-only)")
         .build()?;
 
     let total_steps = 7 + 6 + AUDITED_VOICE_ALLOWLIST.len();
@@ -856,7 +856,7 @@ where
 {
     let _lock = lock_download(models_dir)?;
     let client = reqwest::Client::builder()
-        .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
+        .user_agent("AccentFlow/0.1 (AGPL-3.0-only)")
         .build()?;
     let dir = audioseal_dir(models_dir);
     let total_steps = if include_detector { 2 } else { 1 };
@@ -908,7 +908,7 @@ where
 {
     let _lock = lock_download(models_dir)?;
     let client = reqwest::Client::builder()
-        .user_agent("AccentFlow/0.1 (MIT/Apache-2.0)")
+        .user_agent("AccentFlow/0.1 (AGPL-3.0-only)")
         .build()?;
     let dest = htdemucs_model_path(models_dir);
     if !file_size_if_exists(&dest).0 {
