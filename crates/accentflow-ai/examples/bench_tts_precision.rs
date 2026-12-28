@@ -86,8 +86,17 @@ fn benchmark_cases() -> Vec<Case> {
             seed: 4105,
             batch: 12,
         },
+        Case {
+            id: "uk_multi_chunk",
+            voice: "stuart_bell",
+            text: "First, confirm your headphones are selected so you never hear an echo during the meeting. Next, run the private Discord microphone test and check that the meter moves only while you speak. Finally, switch back to Practice mode whenever you want to rehearse privately on your speakers without transmitting anything to a live call.",
+            seed: 4106,
+            batch: 4,
+        },
     ]
 }
+
+const MIMI_SAMPLES_PER_FRAME: usize = 1920;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SavedLatentCase {
@@ -105,10 +114,10 @@ struct CaseMetrics {
     voice: String,
     seed: u64,
     batch: usize,
-    chunk_count: usize,
-    latent_frames: usize,
-    first_pcm_ms: f64,
-    total_tts_ms: f64,
+    generated_latent_frames: usize,
+    generated_samples_exact_frame_multiple: bool,
+    synth_incl_norm_tok_and_voice_cache_first_pcm_ms: f64,
+    synth_incl_norm_tok_and_voice_cache_total_ms: f64,
     audio_sec: f64,
     rtf: f64,
     samples: usize,
@@ -116,6 +125,12 @@ struct CaseMetrics {
     rms: f32,
     clipped_samples: usize,
     raw_wav: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_chunk_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_latent_frames: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_chunk_frame_counts: Option<Vec<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replay_mimi_first_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,6 +148,9 @@ struct CaseMetrics {
 #[derive(Debug, Serialize)]
 struct ProfileReport {
     profile: String,
+    run_index: usize,
+    run_order_note: String,
+    timing_scope_note: String,
     ort_dll_path: String,
     ort_dll_size: u64,
     ort_dll_sha256: String,
@@ -140,12 +158,12 @@ struct ProfileReport {
     flow_sha256: String,
     mimi_path: String,
     mimi_sha256: String,
-    cold_load_ms: f64,
+    post_hash_session_load_ms: f64,
     cold_first_synth_first_pcm_ms: f64,
     cold_first_synth_total_ms: f64,
     parity_max_abs_diff: f32,
     parity_samples_matched: bool,
-    peak_working_set_mib: f64,
+    isolated_tts_peak_working_set_mib: f64,
     cases: Vec<CaseMetrics>,
 }
 
@@ -241,6 +259,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fp32_dir = parse_arg(&args, "--fp32-dir").map(PathBuf::from);
     let latents_path = parse_arg(&args, "--latents-file").map(PathBuf::from);
     let save_latents = args.iter().any(|a| a == "--save-latents");
+    let run_index: usize = parse_arg(&args, "--run-index")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let run_order_note = parse_arg(&args, "--run-order")
+        .unwrap_or_else(|| "single_sweep_not_balanced".into());
 
     fs::create_dir_all(&out_dir)?;
     let models_dir = default_models_dir();
@@ -352,11 +375,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let cases = benchmark_cases();
+    // Pre-warm every distinct voice state cache before timing so disk reads stay outside warm timers.
+    let mut warmed_voices = std::collections::HashSet::new();
+    for case in &cases {
+        if warmed_voices.insert(case.voice) {
+            let _ = engine.synthesize_streaming_with_seed(
+                "Ready.",
+                case.voice,
+                &glossary,
+                case.batch,
+                9100,
+                |_| {},
+            )?;
+        }
+    }
+
     let mut saved_latents = Vec::new();
     let mut results = Vec::new();
 
     for case in &cases {
-        // Warm production-equivalent seeded streaming inference (strictly no file I/O in timer)
+        // Warm production-equivalent seeded streaming inference.
+        // Note: includes normalization, tokenization, and RAM voice-state cache lookup;
+        // excludes WAV writing, post-render level matching, PTT WAV-write wait, and VAD/queue wait.
         let mut pcm = Vec::new();
         let mut first_pcm_ms = None;
         let t0 = Instant::now();
@@ -374,6 +414,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )?;
         let total_tts_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let generated_latent_frames = pcm.len() / MIMI_SAMPLES_PER_FRAME;
+        let generated_samples_exact_frame_multiple = pcm.len() % MIMI_SAMPLES_PER_FRAME == 0;
         let audio_sec = pcm.len() as f64 / POCKET_TTS_SAMPLE_RATE as f64;
         let rtf = if audio_sec > 0.0 {
             (total_tts_ms / 1000.0) / audio_sec
@@ -384,8 +426,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let raw_wav_path = out_dir.join(format!("{}__{}__seed.wav", profile.as_str(), case.id));
         write_wav_file(&raw_wav_path, &pcm, POCKET_TTS_SAMPLE_RATE)?;
 
-        let mut chunk_count = 0usize;
-        let mut latent_frames = 0usize;
         if save_latents {
             let (chunks, _) = engine.generate_latents_chunked_with_seed(
                 case.text,
@@ -393,8 +433,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &glossary,
                 case.seed,
             )?;
-            chunk_count = chunks.len();
-            latent_frames = chunks.iter().map(|c| c.len()).sum();
+            if chunks.is_empty() || chunks.iter().any(|c| c.is_empty()) {
+                return Err(format!("Generated empty latent chunk for case '{}'", case.id).into());
+            }
             saved_latents.push(SavedLatentCase {
                 id: case.id.into(),
                 voice: case.voice.into(),
@@ -408,21 +449,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Matched-latent decoder replay (isolates Mimi decoder precision from Flow-LM)
         let (mut replay_first_ms, mut replay_total_ms, mut replay_wav_str) = (None, None, None);
         let (mut replay_peak, mut replay_rms, mut replay_clipped) = (None, None, None);
-        let replay_source_chunks: Option<&[Vec<Vec<f32>>]> = if save_latents {
-            saved_latents.last().map(|s| s.chunks.as_slice())
+        let (mut replay_chunk_count, mut replay_latent_frames, mut replay_chunk_frame_counts) =
+            (None, None, None);
+        let replay_source: Option<&SavedLatentCase> = if save_latents {
+            saved_latents.last()
         } else {
             loaded_latents
                 .as_ref()
                 .and_then(|v| v.iter().find(|s| s.id == case.id))
-                .map(|s| s.chunks.as_slice())
         };
-        if let Some(chunks) = replay_source_chunks {
-            chunk_count = chunks.len();
-            latent_frames = chunks.iter().map(|c| c.len()).sum();
+        if let Some(saved) = replay_source {
+            // Strictly validate saved latent metadata & chunk boundaries before replaying
+            if saved.voice != case.voice
+                || saved.text != case.text
+                || saved.seed != case.seed
+                || saved.batch != case.batch
+                || saved.chunks.is_empty()
+                || saved.chunks.iter().any(|c| c.is_empty())
+            {
+                return Err(format!(
+                    "Replay latent metadata mismatch for case '{}' (voice/text/seed/batch/chunks)",
+                    case.id
+                )
+                .into());
+            }
+            let frame_counts: Vec<usize> = saved.chunks.iter().map(|c| c.len()).collect();
+            let total_replay_frames: usize = frame_counts.iter().sum();
             let mut rpcm = Vec::new();
             let mut rf_ms = None;
             let tr = Instant::now();
-            for ch in chunks {
+            for ch in &saved.chunks {
                 engine.decode_latents_streaming(ch, case.batch, |chunk| {
                     if rf_ms.is_none() {
                         rf_ms = Some(tr.elapsed().as_secs_f64() * 1000.0);
@@ -434,6 +490,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (pk, rm, cl) = pcm_stats(&rpcm);
             let rw_path = out_dir.join(format!("{}__{}__replay.wav", profile.as_str(), case.id));
             write_wav_file(&rw_path, &rpcm, POCKET_TTS_SAMPLE_RATE)?;
+            replay_chunk_count = Some(saved.chunks.len());
+            replay_latent_frames = Some(total_replay_frames);
+            replay_chunk_frame_counts = Some(frame_counts);
             replay_first_ms = Some(rf_ms.unwrap_or(rt_ms));
             replay_total_ms = Some(rt_ms);
             replay_wav_str = Some(rw_path.to_string_lossy().to_string());
@@ -447,10 +506,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             voice: case.voice.into(),
             seed: case.seed,
             batch: case.batch,
-            chunk_count,
-            latent_frames,
-            first_pcm_ms: first_pcm_ms.unwrap_or(total_tts_ms),
-            total_tts_ms,
+            generated_latent_frames,
+            generated_samples_exact_frame_multiple,
+            synth_incl_norm_tok_and_voice_cache_first_pcm_ms: first_pcm_ms.unwrap_or(total_tts_ms),
+            synth_incl_norm_tok_and_voice_cache_total_ms: total_tts_ms,
             audio_sec,
             rtf,
             samples: pcm.len(),
@@ -458,6 +517,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rms,
             clipped_samples: clipped,
             raw_wav: raw_wav_path.to_string_lossy().to_string(),
+            replay_chunk_count,
+            replay_latent_frames,
+            replay_chunk_frame_counts,
             replay_mimi_first_ms: replay_first_ms,
             replay_mimi_total_ms: replay_total_ms,
             replay_raw_wav: replay_wav_str,
@@ -475,6 +537,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let report = ProfileReport {
         profile: profile.as_str().into(),
+        run_index,
+        run_order_note,
+        timing_scope_note: "Isolated TTS engine only (excludes ASR, WebView2, audio-daemon, WAV write, PTT file-write wait, and Hands-Free VAD/queue). post_hash_session_load_ms runs after SHA-256 file reads (OS page cache may be warm). Each distinct voice is pre-warmed once before warm timers.".into(),
         ort_dll_path: dll_path.to_string_lossy().to_string(),
         ort_dll_size: ort_size,
         ort_dll_sha256: ort_sha,
@@ -482,12 +547,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         flow_sha256: flow_sha,
         mimi_path: mimi_actual.to_string_lossy().to_string(),
         mimi_sha256: mimi_sha,
-        cold_load_ms,
+        post_hash_session_load_ms: cold_load_ms,
         cold_first_synth_first_pcm_ms: cold_first_ms.unwrap_or(cold_total_ms),
         cold_first_synth_total_ms: cold_total_ms,
         parity_max_abs_diff,
         parity_samples_matched,
-        peak_working_set_mib: peak_working_set_mib(),
+        isolated_tts_peak_working_set_mib: peak_working_set_mib(),
         cases: results,
     };
 
