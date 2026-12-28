@@ -49,7 +49,6 @@ function fmtMb(bytes: number): string {
 }
 
 export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingPath }) => {
-  const [qualityMode, setQualityMode] = useState<"fast" | "quality">("fast");
   const [keepMusic, setKeepMusic] = useState(false);
   const [watermarkEnabled, setWatermarkEnabled] = useState(false);
   const [glossaryText, setGlossaryText] = useState(
@@ -263,12 +262,11 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
       </WorkspaceHeader>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <button
-          onClick={() => {
-            setQualityMode("fast");
-            setKeepMusic(false);
-          }}
+          type="button"
+          aria-pressed={!keepMusic}
+          onClick={() => setKeepMusic(false)}
           className={`cursor-pointer rounded-2xl border p-4 text-left transition ${
-            qualityMode === "fast"
+            !keepMusic
               ? "border-cyan-400/70 bg-cyan-500/12 shadow-[0_0_24px_rgba(6,182,212,0.12)]"
               : "border-slate-800 surface hover:border-slate-700"
           }`}
@@ -276,24 +274,23 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
           <div className="flex items-center justify-between">
             <div className="section-title">
               <Zap className="h-4 w-4 text-cyan-400" />
-              Fast
+              Voice only
             </div>
             <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[11px] text-emerald-300">
               1.2–1.6 GB RAM
             </span>
           </div>
           <p className="mt-1.5 text-xs text-slate-400">
-            For spoken tutorials, screen recordings and voiceovers.
+            For spoken tutorials, screen recordings and voiceovers. Uses the same voice model as Live Phrase Accent.
           </p>
         </button>
 
         <button
-          onClick={() => {
-            setQualityMode("quality");
-            setKeepMusic(true);
-          }}
+          type="button"
+          aria-pressed={keepMusic}
+          onClick={() => setKeepMusic(true)}
           className={`cursor-pointer rounded-2xl border p-4 text-left transition ${
-            qualityMode === "quality"
+            keepMusic
               ? "border-indigo-400/70 bg-indigo-500/12 shadow-[0_0_24px_rgba(129,140,248,0.14)]"
               : "border-slate-800 surface hover:border-slate-700"
           }`}
@@ -301,14 +298,14 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
           <div className="flex items-center justify-between">
             <div className="section-title">
               <Sparkles className="h-4 w-4 text-indigo-400" />
-              Studio quality
+              Keep background music
             </div>
             <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 font-mono text-[11px] text-indigo-300">
               3.5–5 GB RAM
             </span>
           </div>
           <p className="mt-1.5 text-xs text-slate-400">
-            Separate speech to keep background music and sound effects.
+            Uses HTDemucs v4 to keep music and sound effects in dubbed files. Does not change Live Phrase Accent.
           </p>
         </button>
       </div>
@@ -453,8 +450,9 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                   className="h-4 w-4 cursor-pointer accent-indigo-500"
                 />
               </div>
-              {isTauriRuntime() && !modelStatus?.htdemucs_ready && (
+              {keepMusic && isTauriRuntime() && !modelStatus?.htdemucs_ready && (
                 <button
+                  type="button"
                   onClick={() => handleDownloadAddon("htdemucs")}
                   disabled={downloading}
                   className="mt-2.5 w-full cursor-pointer rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-40"
@@ -558,6 +556,15 @@ export const StudioWorkbenchView: React.FC<Props> = ({ downloads, lastRecordingP
                   </div>
                   {asset.installed ? (
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  ) : isTauriRuntime() && asset.id === "htdemucs_vocals" ? (
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadAddon("htdemucs")}
+                      disabled={downloading}
+                      className="shrink-0 cursor-pointer rounded-md border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-semibold text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-40"
+                    >
+                      Download
+                    </button>
                   ) : (
                     <span className="shrink-0 font-mono text-[10px] text-amber-300">MISSING</span>
                   )}
